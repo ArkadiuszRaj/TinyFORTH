@@ -10,6 +10,7 @@ Dokument opisuje zaimplementowaną wersję TinyForth: 32 prymitywy C++, 30 słó
 2. [Składnia i model danych](#2-składnia-i-model-danych)
 3. [Słownik i definicje słów](#3-słownik-i-definicje-słów)
 4. [Referencja 32 prymitywów](#4-referencja-32-prymitywów)
+   - [CREATE i DOES>](#create-i-does)
 5. [Sterowanie wykonaniem tekstu](#5-sterowanie-wykonaniem-tekstu)
 6. [Referencja biblioteki Forth](#6-referencja-biblioteki-forth)
 7. [Uruchamianie na Linuksie](#7-uruchamianie-na-linuksie)
@@ -36,39 +37,38 @@ Podstawowe elementy:
 
 ### 1.1. Organizacja projektu
 
-```text
-TinyForth/
-├── TinyForth.hpp          # Interpreter, słownik i 32 słowa natywne
-├── TinyForth-core.fth     # 30 słów zdefiniowanych w Forth
-├── TinyForth-main.cpp     # Obsługa plików, stdin i REPL na Linuksie
-├── example.fth            # Przykładowy program
-├── Makefile
-├── README.md
-└── TinyForth-reference.md # Niniejsza dokumentacja
+```mermaid
+flowchart LR
+    project["TinyForth/"] --- header["TinyForth.hpp<br/>Interpreter, słownik i 32 słowa natywne"]
+    project --- core["TinyForth-core.fth<br/>30 słów zdefiniowanych w Forth"]
+    project --- main["TinyForth-main.cpp<br/>Obsługa plików, stdin i REPL na Linuksie"]
+    project --- example["example.fth<br/>Przykładowy program"]
+    project --- make["Makefile"]
+    project --- readme["README.md"]
+    project --- reference["TinyForth-reference.md<br/>Niniejsza dokumentacja"]
 ```
 
 ### 1.2. Główna pętla wykonania
 
 Schemat algorytmu zgodny z implementacją:
 
-```text
-Utwórz ramkę z buforem wejściowym i ramką wywołującą
-    |
-    v
-Pomiń białe znaki i pobierz jeden token
-    |
-    +-- koniec wejścia --> zakończ (błąd, jeśli pozostały znaczniki pętli)
-    |
-    +-- słowo w trie ----> natywne? --> wywołaj funkcję ze wskaźnikiem wejścia
-    |                         |
-    |                         nie ---> dla CREATE odłóż adres, potem interpretuj treść
-    |
-    +-- liczba ----------> umieść na stosie
-    |
-    +-- inny token ------> błąd
-    |
-    v
-Pobierz kolejny token
+```mermaid
+flowchart TD
+    frame["Utwórz ramkę z buforem wejściowym<br/>i ramką wywołującą"] --> readToken["Pomiń białe znaki i pobierz token"]
+    readToken --> eof{"Koniec wejścia?"}
+    eof -->|Tak| loops{"Pozostały znaczniki pętli?"}
+    loops -->|Tak| error(["Błąd"])
+    loops -->|Nie| done(["Zakończ"])
+    eof -->|Nie| word{"Słowo w trie?"}
+    word -->|Nie| number{"Liczba?"}
+    number -->|Nie| error
+    number -->|Tak| push["Umieść liczbę na stosie"]
+    word -->|Tak| native{"Słowo natywne?"}
+    native -->|Tak| call["Wywołaj funkcję<br/>ze wskaźnikiem wejścia"]
+    native -->|Nie| body["Dla CREATE odłóż adres na stos,<br/>następnie interpretuj treść słowa"]
+    push --> readToken
+    call --> readToken
+    body --> readToken
 ```
 
 Główna pętla nie sprawdza nazw konkretnych słów: ani `:`, ani `IF`, ani `BEGIN`. Ich semantyka znajduje się w słowniku i funkcjach przypisanych do wpisów.
@@ -155,20 +155,10 @@ Węzły trie przechowują pojedyncze znaki nazwy. `child` wskazuje pierwszego po
 
 Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego. Treść słowa tekstowego nie jest jednak kopiowana.
 
-```text
-           root
-           /  \
-          D    S
-         /      \
-        U        Q
-        |        |
-        P*       U
-                 |
-                 A
-                 |
-                 R
-                 |
-                 E*
+```mermaid
+flowchart TD
+    root["root"] --> d["D"] --> u1["U"] --> p["P*"]
+    root --> s["S"] --> q["Q"] --> u2["U"] --> a["A"] --> r["R"] --> e["E*"]
 ```
 
 Gwiazdka oznacza węzeł zawierający indeks pełnego słowa (`DUP`, `SQUARE`). Prefiks może być zarówno pełnym słowem, jak i początkiem dłuższej nazwy.
@@ -237,8 +227,47 @@ Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ic
 | `ALLOT` | `( n -- )` | Przesuwa `HERE` o n bajtów ze znakiem w granicach obszaru. |
 | `,` | `( x -- )` | Zapisuje komórkę pod wyrównanym `HERE` i po sukcesie dodaje 4 do `HERE`. |
 
-`CREATE` działa także przez zagnieżdżone słowa pomocnicze. Nie zajmuje miejsca
-na dane poza ewentualnym wyrównaniem. `DOES>` wymaga wywołania w definicji
+`;` kończy definicję rozpoczętą przez `:`, a `)` kończy komentarz. Oba znaczniki są rozpoznawane poza słownikiem.
+
+#### CREATE i DOES>
+
+Oba przykłady można uruchomić bez biblioteki `TinyForth-core.fth`.
+
+**`CREATE nazwa`** pobiera nazwę z głównego wejścia `eval`, nawet gdy
+`CREATE` wywołano przez zagnieżdżone słowa pomocnicze. Zapamiętuje wyrównany
+adres `HERE` w nowym wpisie słownika. Dopiero wywołanie utworzonego słowa
+odkłada ten adres na stos `( -- addr )`.
+
+```forth
+CREATE T 11 , 22 ,
+T @ .
+T 4 + @ .
+```
+
+Program wypisuje `11 22`. Każdy przecinek zapisuje jedną komórkę i przesuwa
+`HERE` o 4 bajty. Samo `CREATE` jedynie wyrównuje adres, więc dwa kolejne
+wywołania bez przydziału pamięci mogą zapamiętać ten sam adres. Aby
+zarezerwować komórkę bez zapisywania wartości, użyj `4 ALLOT`.
+
+**`DOES>`** rozdziela w definicji słowa dwie czynności. Kod przed `DOES>`
+tworzy i przygotowuje nowy wpis. Kod po `DOES>` wykona się przy każdym
+wywołaniu utworzonego słowa, z adresem danych na szczycie stosu.
+
+```forth
+: STALA CREATE , DOES> @ ;
+42 STALA A
+17 STALA B
+A . B .
+```
+
+1. W `42 STALA A` słowo `CREATE` pobiera nazwę `A`, a `,` zdejmuje ze stosu
+   liczbę 42 i zapisuje ją pod adresem przypisanym do `A`.
+2. `DOES>` przypisuje słowu `A` tekst `@` i kończy wykonanie `STALA`.
+   Wywołanie `17 STALA B` tworzy drugie słowo z własną komórką.
+3. Wywołanie `A` odkłada adres komórki, a `@` zastępuje go jej zawartością.
+   Efekt na stosie to `( -- x )`. Ostatnia linia wypisuje `42 17`.
+
+`DOES>` wymaga wywołania w definicji
 bez aktywnych znaczników pętli w tej ramce. Ostatni wpis w słowniku musi
 pochodzić z `CREATE`. Przy wykonaniu tego wpisu interpreter odkłada adres
 i interpretuje zachowany widok tekstu. Źródło definicji musi pozostać dostępne
@@ -248,9 +277,6 @@ brak pola danych, ponieważ nigdy nie jest wyrównany do 4 bajtów.
 Błędy nie cofają skutków wcześniejszych słów. Jeśli po `CREATE` zabraknie
 miejsca na `,`, wpis pozostanie w słowniku. Ujemne `ALLOT` może spowodować
 ponowne użycie adresów zapisanych w słowniku.
-
-
-`;` i `)` są znacznikami rozpoznawanymi przez te funkcje. Nie są osobnymi, wbudowanymi wpisami słownika.
 
 ### 4.2. Operacje stosowe — 4 słowa
 
@@ -353,15 +379,13 @@ Przy wykonaniu:
 
 wywołanie `ABS` tworzy ramkę z tekstem `DUP 0< IF NEGATE THEN`. Następnie `IF` tworzy własną ramkę z tekstem `0= ?SKIP IF ELSE THEN |`. Funkcja `?SKIP` ma pobrać parametry z tej drugiej ramki, ale zmienić tekst, który będzie dalej wykonywany przez `ABS`.
 
-```text
-Ramka ABS (rodzic)
-    input --> NEGATE THEN
-         ^
-         | zmiana pozycji wejścia
-         |
-Ramka IF (bieżąca)
-    input --> IF ELSE THEN |
-              ^ parametry odczytuje ?SKIP
+```mermaid
+flowchart TB
+    current["Ramka IF (bieżąca)"] -->|input| args["IF ELSE THEN #124;"]
+    skip["?SKIP"] -->|odczytuje parametry| args
+    skip -->|zmienia pozycję wejścia| parentInput["input"]
+    parentFrame["Ramka ABS (rodzic)"] --- parentInput
+    parentInput --> rest["NEGATE THEN"]
 ```
 
 Bieżąca ramka służy do odczytu argumentów tekstowych. Rodzic jest celem operacji na pozycji wykonania. Ten mechanizm nie wymaga specjalnej obsługi nazw konstrukcji wysokopoziomowych w głównej pętli interpretera.

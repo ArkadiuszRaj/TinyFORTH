@@ -41,8 +41,12 @@ adresy są offsetami, a nie fizycznymi adresami procesu.
 
 ## CREATE i DOES>
 
-Po załadowaniu `TinyForth-core.fth` można użyć stałych, zmiennych i własnych
-słów definiujących. Przykład wypisuje 42, 43 i 11.
+Wbudowane słowo `CREATE` tworzy nowe słowo, które po wywołaniu odkłada
+na stos adres swoich danych. `DOES>` określa, co ma się wtedy stać z tym
+adresem. [Opis obu słów z przykładami](TinyForth-reference.md#create-i-does).
+
+Poniższy przykład korzysta z `CONSTANT`, `VARIABLE` i `1+` z pliku
+`TinyForth-core.fth`. Wypisuje 42, 43 i 11.
 
 ```forth
 42 CONSTANT ANSWER
