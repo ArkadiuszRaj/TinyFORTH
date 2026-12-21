@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 // Text interpreter. Buffers containing definitions must remain alive
 // and unchanged for the lifetime of those definitions.
-template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16>
+template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16,
+         size_t MaxNodes = 256>
 class TinyForth {
 public:
     using Cell = uint32_t;
@@ -135,17 +137,30 @@ public:
     }
     size_t depth() const { return sp; }
     size_t wordCount() const { return usedWords; }
+    size_t nodeCount() const { return nextNode; } // Includes the root.
+    static constexpr size_t wordCapacity() { return N; }
+    static constexpr size_t nodeCapacity() { return MaxNodes; }
+    static constexpr size_t nodeSize() { return sizeof(Node); }
 
 private:
-    static_assert(N >= 32 && MaxName >= 7 && N * MaxName < 65535);
-    using Id = uint16_t;
+    // The built-ins occupy 32 words and 89 nodes (including the root).
+    static_assert(N >= 32 && N <= 65535);
+    static_assert(MaxName >= 7);
+    static_assert(MaxNodes >= 89 && MaxNodes <= 65536);
+    // Node index 0 is the root / null link; word index 0 means no word.
+    using NodeIndex = std::conditional_t<(MaxNodes <= 256), uint8_t, uint16_t>;
+    using WordIndex = std::conditional_t<(N <= 255), uint8_t, uint16_t>;
     struct Word {
         Native native = nullptr;
         View body{};
         Cell data = UINT32_MAX; // CREATE addresses are always aligned.
     };
-    struct Node { Id child = 0, sibling = 0, word = 0; char ch = 0; };
-    struct Token { View text; Id word; bool numeric; Cell value; };
+    struct Node {
+        NodeIndex child = 0, sibling = 0;
+        WordIndex word = 0;
+        char ch = 0;
+    };
+    struct Token { View text; WordIndex word; bool numeric; Cell value; };
     struct Frame {
         View input;
         Frame* parent;
@@ -160,20 +175,22 @@ private:
 
     std::array<Cell, 64> stack{};
     size_t sp = 0;
-    std::array<Node, N * MaxName + 1> nodes{};
+    std::array<Node, MaxNodes> nodes{};
     std::array<Word, N + 1> words{};
-    Id nextNode = 1, usedWords = 0; // 0 = root / no word
+    size_t nextNode = 1, usedWords = 0; // Counters can reach capacity, not just the last index.
     Emit output;
     Read read;
     Write write;
     Frame* active = nullptr;
     Cell base, here, limit; // Backend addresses, limit is exclusive.
-    Id latest = 0;
+    WordIndex latest = 0;
 
     static bool white(char c) { return static_cast<unsigned char>(c) <= ' '; }
-    Id child(Id node, char ch) const {
-        for (Id i = nodes[node].child; i; i = nodes[i].sibling)
+    NodeIndex child(NodeIndex node, char ch) const {
+        for (auto i = nodes[node].child; i; i = nodes[i].sibling) {
             if (nodes[i].ch == ch) return i;
+            if (std::char_traits<char>::lt(ch, nodes[i].ch)) break;
+        }
         return 0;
     }
 
@@ -181,37 +198,48 @@ private:
         if (name.empty() || name.size() > MaxName) return false;
         for (char ch : name) if (white(ch)) return false;
 
-        Id node = 0;
-        for (char ch : name) {
-            // Keep siblings in byte order so WORDS can stream sorted names.
-            Id prev = 0, i = nodes[node].child;
-            while (i && std::char_traits<char>::lt(nodes[i].ch, ch)) {
-                prev = i;
-                i = nodes[i].sibling;
+        // Find the existing prefix and the insertion point in its sorted
+        // sibling list. Do not modify the trie until both pools have room.
+        NodeIndex node = 0, prev = 0, next = 0;
+        size_t matched = 0;
+        for (; matched < name.size(); ++matched) {
+            const char ch = name[matched];
+            prev = 0;
+            next = nodes[node].child;
+            while (next && std::char_traits<char>::lt(nodes[next].ch, ch)) {
+                prev = next;
+                next = nodes[next].sibling;
             }
-            if (!i || nodes[i].ch != ch) {
-                if (usedWords == N || nextNode >= nodes.size()) return false;
-                nodes[nextNode] = {0, i, 0, ch};
-                i = nextNode++;
-                if (prev) nodes[prev].sibling = i;
-                else nodes[node].child = i;
-            }
+            if (!next || nodes[next].ch != ch) break;
+            node = next;
+        }
+        if (matched == name.size() && nodes[node].word) {
+            latest = nodes[node].word;
+            words[latest] = word;
+            return true;
+        }
+
+        if (usedWords == N || name.size() - matched > MaxNodes - nextNode)
+            return false;
+
+        // Only the first new node has siblings. The rest form a new chain.
+        for (; matched < name.size(); ++matched) {
+            const auto i = static_cast<NodeIndex>(nextNode++);
+            nodes[i] = {0, next, 0, name[matched]};
+            if (prev) nodes[prev].sibling = i;
+            else nodes[node].child = i;
             node = i;
+            prev = next = 0;
         }
-        Id& id = nodes[node].word;
-        if (!id) {
-            if (usedWords == N) return false;
-            id = ++usedWords;
-        }
-        words[id] = word;
-        latest = id;
+        latest = nodes[node].word = static_cast<WordIndex>(++usedWords);
+        words[latest] = word;
         return true;
     }
 
     // One pass over characters: follow the trie and recognize unsigned decimal.
     Token scan(View& src) const {
         while (!src.empty() && white(src.front())) src.remove_prefix(1);
-        Id node = 0;
+        NodeIndex node = 0;
         bool match = true, numeric = true;
         Cell value = 0;
         size_t len = 0;
@@ -229,7 +257,7 @@ private:
             } else numeric = false;
         }
 
-        Token t{src.substr(0, len), match ? nodes[node].word : Id{0},
+        Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
                 numeric && len != 0, value};
         src.remove_prefix(len);
         return t;
@@ -423,10 +451,10 @@ private:
     }
     bool printWords() const {
         if (!output) return false;
-        std::array<Id, MaxName> path;
+        std::array<NodeIndex, MaxName> path;
         size_t depth = 0;
         bool first = true;
-        Id node = nodes[0].child;
+        NodeIndex node = nodes[0].child;
         while (node) {
             path[depth++] = node;
             if (nodes[node].word) {

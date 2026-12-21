@@ -9,7 +9,8 @@
 #include <utility>
 
 namespace {
-    using Forth = TinyForth<256>;
+    // Preserve the previous CLI capacity even for 256 unrelated 12-byte names.
+    using Forth = TinyForth<256, 12, 16, 3073>;
     using Cell = Forth::Cell;
 
     // A small virtual data memory for Linux. Forth addresses are byte offsets,

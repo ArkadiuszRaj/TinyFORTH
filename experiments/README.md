@@ -62,6 +62,6 @@ Eksperyment korzysta ze wspólnego alokatora interpretera.
   od 1024 i musi kończyć się przed 64000. ALLOT zna granicę RAM, ale nie rezerwacje eksperymentu.
 - Wymagane są poprawne indeksy, zagnieżdżenia i wolne miejsca na stosie
   na wyniki pośrednie. Po błędzie wewnątrz pętli najlepiej zacząć nową sesję.
-- Testy dotyczą konfiguracji linuksowej TinyForth<256>. Domyślne TinyForth<>
+- Testy dotyczą konfiguracji linuksowej TinyForth<256, 12, 16, 3073>. Domyślne TinyForth<>
   ma 64 miejsca, z których po załadowaniu podstawowej biblioteki zostają 2.
   Pełny eksperyment przekracza ten limit.

@@ -8,6 +8,7 @@ słów i struktur sterujących w pliku TinyForth-core.fth.
 
 Wymaga kompilatora C++23 (testowano GCC 14) i GNU Make:
 
+    make clean
     make
     make test
 
@@ -79,5 +80,10 @@ jako `static constexpr char[]`. Słownik i dane są zapisywane w RAM.
 Przy `directRead` lub `directWrite` podaj w konstruktorze początek
 i wyłączną granicę wydzielonej pamięci RAM, aby włączyć alokację.
 [Przykład konfiguracji](TinyForth-reference.md#85-backend-pamięci-stm32).
-Po załadowaniu biblioteki 62 wpisy są zajęte. Domyślne `TinyForth<>`
-mieści 64 nazwy, więc do większego programu dobierz odpowiednie `N`.
+Pule słów i węzłów są niezależne, bez dynamicznej alokacji:
+`TinyForth<N, MaxName, MaxDepth, MaxNodes>`. Domyślne `TinyForth<>`
+mieści 64 nazwy i 256 węzłów (4 B na węzeł, 1024 B na pulę trie).
+Po załadowaniu biblioteki zajęte są 62 wpisy i 193 węzły, wliczając
+korzeń. Do większego programu dobierz oba limity. Szczegóły:
+[budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
+[rozmiary struktur](TinyForth-reference.md#91-rozmiary-struktur).

@@ -27,7 +27,7 @@ Podstawowe elementy:
 | Element | Implementacja |
 |---|---|
 | Tokenizer | Jedno przejście po znakach tokenu, bez kopiowania tekstu |
-| Słownik | Trie indeksowane 16-bitowymi indeksami |
+| Słownik | Kompaktowe trie, indeksy 8- lub 16-bitowe |
 | Słowo natywne | Wskaźnik do funkcji C++ |
 | Słowo tekstowe | Widok `std::string_view` na treść definicji |
 | Stos danych | 64 komórki po 32 bity |
@@ -143,25 +143,69 @@ struct Word {
     Cell data = UINT32_MAX;
 };
 
+using NodeIndex = std::conditional_t<(MaxNodes <= 256), uint8_t, uint16_t>;
+using WordIndex = std::conditional_t<(N <= 255), uint8_t, uint16_t>;
+
 struct Node {
-    uint16_t child = 0;
-    uint16_t sibling = 0;
-    uint16_t word = 0;
+    NodeIndex child = 0;
+    NodeIndex sibling = 0;
+    WordIndex word = 0;
     char ch = 0;
 };
 ```
 
-Węzły trie przechowują pojedyncze znaki nazwy. `child` wskazuje pierwszego potomka, `sibling` kolejnego potomka na tym samym poziomie, a `word` indeks wpisu w tabeli słów. Zero oznacza brak elementu (w przypadku indeksu węzła: indeks 0 jest korzeniem). Potomków wyszukuje się liniowo w liście rodzeństwa, nie w pełnej tablicy alfabetu.
+Węzły trie przechowują pojedyncze znaki nazwy. `child` wskazuje pierwszego
+potomka, `sibling` kolejnego potomka na tym samym poziomie, a `word` indeks
+wpisu w tabeli słów. Zero oznacza brak elementu (w przypadku indeksu węzła:
+indeks 0 jest korzeniem). Potomków wyszukuje się liniowo w posortowanej
+bajtowo liście jednokierunkowej, nie w pełnej tablicy alfabetu. Gdy znak
+na liście jest już większy od szukanego, wyszukiwanie można zakończyć.
 
-Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego. Treść słowa tekstowego nie jest jednak kopiowana.
+Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego.
+Treść słowa tekstowego nie jest jednak kopiowana.
+
+**Logiczne drzewo** — fragment dla trzech wbudowanych słów:
+`DOES>`, `DROP` i `DUP`. Wszystkie współdzielą jeden węzeł `D`,
+z którego wychodzą trzy gałęzie.
 
 ```mermaid
 flowchart TD
-    root["root"] --> d["D"] --> u1["U"] --> p["P*"]
-    root --> s["S"] --> q["Q"] --> u2["U"] --> a["A"] --> r["R"] --> e["E*"]
+    root["root"] --> d["D"]
+    d --> o["O"] --> e["E"] --> s["S"] --> gt["> *"]
+    d --> r["R"] --> o2["O"] --> p1["P *"]
+    d --> u["U"] --> p2["P *"]
+    classDef terminal fill:#dcefe0,stroke:#327343,color:#183d24
+    class gt,p1,p2 terminal
 ```
 
-Gwiazdka oznacza węzeł zawierający indeks pełnego słowa (`DUP`, `SQUARE`). Prefiks może być zarówno pełnym słowem, jak i początkiem dłuższej nazwy.
+Gwiazdka oznacza węzeł zawierający indeks pełnego słowa. Prefiks może być
+zarówno pełnym słowem, jak i początkiem dłuższej nazwy (np. `DUP` i `DUP2`).
+
+**Reprezentacja w pamięci** — te same trzy gałęzie, ale `D` zawiera tylko
+jeden indeks `child`. Kolejne dzieci osiągamy po indeksach `sibling`:
+
+```mermaid
+flowchart TD
+    d["D"] -->|child| o["O"]
+    o -. sibling .-> r["R"]
+    r -. sibling .-> u["U"]
+    o -->|child| e["E"] --> s["S"] --> gt["> *"]
+    r -->|child| o2["O"] --> p1["P *"]
+    u -->|child| p2["P *"]
+    classDef terminal fill:#dcefe0,stroke:#327343,color:#183d24
+    class gt,p1,p2 terminal
+```
+
+Dla czytelności pominięto pozostałe słowa i odnośniki zerowe. Strzałki
+ciągłe reprezentują `child`, przerywane — `sibling`. Dzięki kolejności
+`O → R → U` przejście przez trie używane w `WORDS` wypisuje nazwy
+w porządku leksykograficznym, bez sortowania i dodatkowej tablicy nazw.
+
+Pule węzłów i słów mają niezależne, statyczne rozmiary. Przed dodaniem
+nazwy interpreter znajduje istniejący prefiks oraz sprawdza zapas obu pul.
+Brak miejsca nie pozostawia częściowo utworzonej ścieżki. Redefinicja istniejącej
+nazwy nie przydziela nowych węzłów ani wpisów i jest możliwa nawet przy
+całkowicie zapełnionych pulach.
 
 ### 3.2. Definicje tekstowe
 
@@ -616,7 +660,8 @@ Konsekwencją jest rosnące zużycie RAM podczas długich sesji. Nawet błędne 
 ### 8.1. Parametry i typy
 
 ```cpp
-template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16>
+template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16,
+         size_t MaxNodes = 256>
 class TinyForth;
 ```
 
@@ -625,8 +670,15 @@ class TinyForth;
 | `N` | 64 | Maksymalna liczba **różnych nazw**, w tym 32 słowa natywne. |
 | `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
 | `MaxDepth` | 16 | Maksymalny poziom rekursji interpretacji, od 0 w buforze głównym. |
+| `MaxNodes` | 256 | Maksymalna liczba węzłów trie, łącznie z korzeniem. |
 
-Warunki statyczne: `N >= 32`, `MaxName >= 7`, `N * MaxName < 65535`. Program linuksowy instancjonuje `TinyForth<256>` z pozostałymi domyślnymi parametrami.
+Warunki statyczne: `32 <= N <= 65535`, `MaxName >= 7`,
+`89 <= MaxNodes <= 65536` (32 prymitywy zajmują 89 węzłów z korzeniem).
+`N` i `MaxNodes` są niezależnymi limitami; wyczerpanie któregokolwiek
+uniemożliwia dodanie słowa wymagającego nowych zasobów. Można dobrać je
+do rzeczywistej liczby nazw i ich wspólnych prefiksów. Program linuksowy
+instancjonuje `TinyForth<256, 12, 16, 3073>`, zachowując dotychczasową
+pojemność 256 nazw i pulę 256 × 12 + 1 węzłów.
 
 ```cpp
 using Cell = uint32_t;
@@ -651,6 +703,10 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 | `pop(Cell& v)` | Zdejmuje komórkę; `false` dla pustego stosu. |
 | `depth() const` | Liczba komórek na stosie. |
 | `wordCount() const` | Liczba zajętych wpisów słownika. |
+| `nodeCount() const` | Liczba zajętych węzłów trie, wliczając korzeń. |
+| `wordCapacity()` | Statyczna pojemność tabeli słów (`N`). |
+| `nodeCapacity()` | Statyczna pojemność puli węzłów (`MaxNodes`). |
+| `nodeSize()` | Statyczna funkcja zwracająca `sizeof(Node)` w bajtach. |
 | `directRead(Cell, Cell&, size_t)` | Statyczny backend odczytu adresu wprost. |
 | `directWrite(Cell, Cell, size_t)` | Statyczny backend zapisu adresu wprost. |
 
@@ -736,14 +792,56 @@ W oprogramowaniu wywoływanym przez zewnętrznych klientów należy zastosować 
 | Element | Wielkość |
 |---|---|
 | Stos danych | 64 × 4 B = 256 B |
-| Tabela węzłów trie | `N * MaxName + 1` węzłów |
+| Tabela węzłów trie | `MaxNodes` węzłów |
 | Tabela słów | `N + 1` wpisów |
 | Znaczniki pętli | 8 widoków tekstowych na ramkę wykonania |
 | Wywołania | Ramka C++ na poziom interpretacji |
 | Źródło definicji | Pamięć dostarczona przez użytkownika, poza obiektem interpretera |
 | Pamięć danych CLI | 65536 B, poza obiektem interpretera |
 
-Typowy węzeł trie ma 8 bajtów. Przy parametrach domyślnych 64 × 12 + 1 daje 769 węzłów. Rzeczywiste `sizeof(Word)`, `sizeof(Node)`, `sizeof(TinyForth<64>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników, wyrównania oraz kompilatora. W szczególności 64-bitowy Linux i 32-bitowy Cortex-M różnią się rozmiarem widoku tekstowego i wskaźników. Nie należy utożsamiać rozmiaru obiektu ze szczytowym zużyciem stosu C++ ani pamięcią zajmowaną przez tekst źródłowy.
+Szerokości indeksów są wybierane podczas kompilacji, niezależnie od siebie:
+
+| Maks. węzłów (z korzeniem) | Maks. słów | Indeks węzła | Indeks słowa | Typowy rozmiar węzła |
+|---:|---:|---:|---:|---:|
+| ≤ 256 | ≤ 255 | 8 bitów | 8 bitów | 4 B |
+| ≤ 256 | > 255 | 8 bitów | 16 bitów | 6 B |
+| > 256 | ≤ 255 | 16 bitów | 8 bitów | 6 B |
+| > 256 | > 255 | 16 bitów | 16 bitów | 8 B |
+
+Indeksy węzłów rozpoczynają się od zera (korzeń), a słów od jedynki.
+Liczniki zajętości mają typ `size_t`, żeby pomieścić także wartość
+po całkowitym wypełnieniu tabeli (np. 256 węzłów przy indeksach 8-bitowych).
+
+Dla domyślnego `TinyForth<>` sama pula trie zajmuje teraz
+**256 × 4 B = 1024 B** zamiast wcześniejszych 769 × 8 B = 6152 B,
+czyli o 5128 B mniej (około 83%). Jest to oszczędność puli, nie całego
+interpretera, i wynika zarówno z węższych indeksów, jak i mniejszej,
+niezależnie dobieranej pojemności. Domyślna konfiguracja nie gwarantuje
+miejsca na 64 dowolne, niezależne nazwy o długości 12 bajtów.
+
+Stan słownika dla dostarczonej biblioteki:
+
+| Stan | Zajęte słowa | Zajęte węzły (z korzeniem) |
+|---|---:|---:|
+| Po konstrukcji | 32 | 89 |
+| Po wczytaniu `TinyForth-core.fth` | 62 | 193 |
+| Domyślne pojemności | 64 | 256 |
+
+Do większych programów można np. wybrać `TinyForth<96, 12, 16, 384>`
+(pula trie 384 × 6 B = 2304 B). Dla gwarancji pojemności wszystkich nazw
+niezależnie od współdzielenia prefiksów, można przyjąć `N * MaxName + 1`
+jako `MaxNodes`, o ile mieści się w limicie 65536.
+
+W pomiarze na 64-bitowym Linuksie (GCC 14.2) rozmiar całej domyślnej
+instancji `sizeof(TinyForth<>)` spadł z 8552 B do 3432 B.
+Nie jest to pomiar na STM32.
+
+Rzeczywiste rozmiary `sizeof(Word)`, `nodeSize()`,
+`sizeof(TinyForth<>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników,
+wyrównania oraz kompilatora. W szczególności 64-bitowy Linux i 32-bitowy
+Cortex-M różnią się rozmiarem widoku tekstowego i wskaźników. Nie należy
+utożsamiać rozmiaru obiektu ze szczytowym zużyciem stosu C++, pamięcią danych
+dla `CREATE` ani pamięcią zajmowaną przez tekst źródłowy.
 
 ### 9.2. Świadome ograniczenia tej wersji
 
