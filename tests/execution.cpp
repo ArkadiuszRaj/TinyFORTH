@@ -1,0 +1,168 @@
+#include "../TinyForth.hpp"
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return false; \
+} } while (false)
+
+template<class Forth>
+static bool top(Forth& f, uint32_t expected) {
+    uint32_t v;
+    return f.pop(v) && v == expected;
+}
+
+template<class Forth>
+static bool drain(Forth& f, size_t budget) {
+    using Status = typename Forth::Status;
+    // The limit here is a test watchdog, not interpreter policy.
+    for (size_t i = 0; i < 10000; ++i) {
+        const auto s = f.step(budget);
+        if (s != Status::Running) return s == Status::Done;
+    }
+    return false;
+}
+
+static bool stepping() {
+    using Forth = TinyForth<>;
+    using Status = Forth::Status;
+    Forth f;
+    CHECK(f.status() == Status::Idle && f.step() == Status::Idle);
+    CHECK(f.start(": TWICE DUP + ; 3 TWICE 4 +"));
+    CHECK(f.step(0) == Status::Running && f.wordCount() == 37);
+    CHECK(f.step() == Status::Running && f.wordCount() == 38 && f.depth() == 0);
+    CHECK(f.step() == Status::Running && f.depth() == 1); // 3
+    CHECK(!f.start("999") && !f.eval("999")); // cannot overwrite suspended program
+    CHECK(f.step() == Status::Running && f.depth() == 1); // TWICE (enters frame)
+    CHECK(f.step() == Status::Running && f.depth() == 2); // DUP
+    CHECK(f.step() == Status::Running && f.depth() == 1); // +
+    CHECK(f.step(2) == Status::Done && top(f, 10)); // 4 +
+    CHECK(f.step() == Status::Done && f.run() == Status::Done);
+    CHECK(f.start("  ") && f.step() == Status::Done);
+    CHECK(f.start("1 2 3") && f.step(2) == Status::Running);
+    CHECK(f.cancel() && f.status() == Status::Idle && f.depth() == 2);
+    CHECK(f.eval("+") && top(f, 3));
+    CHECK(f.run("TWICE") == Status::Failed && f.lastError() == Forth::Error::StackUnderflow);
+    CHECK(f.run("21 TWICE") == Status::Done && top(f, 42));
+    // C++ natives must not recursively restart or advance the same instance.
+    CHECK(f.add("REENTER", [](Forth& f, Forth::View&) {
+        return !f.start("4") && !f.cancel() &&
+               f.step() == Status::Failed && f.run() == Status::Failed;
+    }));
+    CHECK(f.eval("REENTER 7") && top(f, 7));
+    return true;
+}
+
+static bool loopsAndScopes() {
+    using Forth = TinyForth<>;
+    using Status = Forth::Status;
+    Forth f;
+    std::ifstream in("TinyForth-core.fth");
+    const std::string source{std::istreambuf_iterator<char>(in), {}};
+    CHECK(!source.empty() && f.start(source) && drain(f, 1));
+    CHECK(f.wordCount() == 67 && f.nodeCount() == 213);
+    // Both conditions and loop marks survive yields.
+    CHECK(f.start(": BRANCH DUP 0= IF DROP 77 ELSE 2 * THEN ; 0 BRANCH 3 BRANCH"));
+    CHECK(drain(f, 1) && top(f, 6) && top(f, 77));
+    CHECK(f.start(": COUNT 3 BEGIN 2 BEGIN 1- DUP 0= UNTIL DROP 1- DUP 0= UNTIL ; COUNT"));
+    CHECK(drain(f, 1) && top(f, 0));
+    CHECK(f.start(": FOREVER BEGIN AGAIN ; FOREVER"));
+    for (size_t i = 0; i < 64; ++i) CHECK(f.step(3) == Status::Running);
+    CHECK(f.cancel());
+    CHECK(f.eval("5 QUAD") && top(f, 625));
+    return true;
+}
+
+static bool definingWords() {
+    using Forth = TinyForth<>;
+    using Error = Forth::Error;
+    Forth f;
+    CHECK(f.start(": HEADER CREATE ; : MAKE HEADER DOES> 4 + ; MAKE A A"));
+    CHECK(drain(f, 1) && top(f, 4));
+    CHECK(f.eval(": BAD DOES> 99 + ;"));
+    CHECK(!f.eval("BAD") && f.lastError() == Error::InvalidControlFlow);
+    CHECK(f.eval("A") && top(f, 4));
+    CHECK(f.eval("CREATE B"));
+    CHECK(!f.eval("BAD") && f.eval("B") && top(f, 0));
+    CHECK(f.eval(": INNER CREATE DOES> 8 + ; : OUTER INNER DOES> 16 + ;"));
+    CHECK(!f.eval("OUTER C") && f.lastError() == Error::InvalidControlFlow);
+    CHECK(f.eval("C") && top(f, 8));
+    CHECK(f.eval(": MAKER CREATE DOES> 12 + ; MAKER A A") && top(f, 12));
+    CHECK(f.eval(": PLAIN CREATE ; : TWO CREATE PLAIN DOES> 20 + ; TWO D E D E")
+          && top(f, 20) && top(f, 0));
+    CHECK(f.add("REDEF", [](Forth& f, Forth::View&) { return f.defineText("Z", "42"); }));
+    CHECK(f.eval(": REPLACE CREATE REDEF DOES> 3 + ;"));
+    CHECK(!f.eval("REPLACE Z") && f.lastError() == Error::InvalidControlFlow);
+    CHECK(f.eval("Z") && top(f, 42));
+    CHECK(f.start("MAKE X") && f.step(3) == Forth::Status::Running);
+    CHECK(f.cancel() && !f.eval("BAD") && f.eval("X") && top(f, 0));
+    return true;
+}
+
+static bool primitives() {
+    using Forth = TinyForth<80, 12, 3, 256, 4, 2>;
+    using Error = Forth::Error;
+    static_assert(Forth::stackCapacity() == 4 && Forth::markCapacity() == 2);
+    Forth f;
+    CHECK(f.eval("1 2 3 ROT DEPTH") && top(f, 3) && top(f, 1) && top(f, 3) && top(f, 2));
+    CHECK(f.eval("10 20 30 2 PICK") && top(f, 10) && top(f, 30) && top(f, 20) && top(f, 10));
+    CHECK(f.eval("5 6 0 PICK") && top(f, 6) && top(f, 6) && top(f, 5));
+    CHECK(f.eval("1 31 LSHIFT") && top(f, 0x80000000u));
+    CHECK(f.eval("4294967295 31 RSHIFT") && top(f, 1));
+    CHECK(f.eval("4294967295 0 LSHIFT") && top(f, UINT32_MAX));
+    CHECK(!f.eval("1 32 LSHIFT") && f.lastError() == Error::InvalidShift && top(f, 32) && top(f, 1));
+    CHECK(!f.eval("1 4294967295 RSHIFT") && f.lastError() == Error::InvalidShift && top(f, UINT32_MAX) && top(f, 1));
+    CHECK(!f.eval("7 1 PICK") && f.lastError() == Error::InvalidIndex && top(f, 1) && top(f, 7));
+    CHECK(!f.eval("ROT") && f.lastError() == Error::StackUnderflow);
+    CHECK(!f.eval("1 2 3 4 DEPTH") && f.lastError() == Error::StackOverflow && f.depth() == 4);
+    CHECK(top(f, 4) && top(f, 3) && top(f, 2) && top(f, 1));
+    CHECK(f.eval(": M MARK ; : B 0 ?BACK ; : TOO M M M ;"));
+    CHECK(!f.eval("TOO") && f.lastError() == Error::MarkOverflow);
+    CHECK(f.eval(": R R ;"));
+    CHECK(!f.eval("R") && f.lastError() == Error::DepthLimit && f.error().depth == 3);
+    CHECK(f.eval(": F M ;") && !f.eval("F") && f.lastError() == Error::InvalidControlFlow);
+    CHECK(f.eval(": OK M B ; OK"));
+    TinyForth<37, 12, 0, 111, 1, 0> tiny;
+    CHECK(tiny.eval("9") && top(tiny, 9));
+    CHECK(!tiny.eval(": DUP 1 ; DUP") && tiny.lastError() == decltype(tiny)::Error::DepthLimit);
+    return true;
+}
+
+static bool diagnostics() {
+    using Forth = TinyForth<>;
+    using Error = Forth::Error;
+    Forth f;
+    CHECK(!f.eval("  12 MISSING ") && f.lastError() == Error::UnknownWord);
+    auto d = f.error();
+    CHECK(d.token == "MISSING" && d.offset == 5 && d.depth == 0 && top(f, 12));
+    CHECK(!f.eval("4294967296") && f.lastError() == Error::NumberOverflow);
+    CHECK(!f.eval("4294967296X") && f.lastError() == Error::UnknownWord);
+    CHECK(!f.eval("7 0 /") && f.lastError() == Error::DivisionByZero && top(f, 0) && top(f, 7));
+    CHECK(!f.eval("2147483648 4294967295 /") && f.lastError() == Error::ArithmeticOverflow
+          && top(f, UINT32_MAX) && top(f, 0x80000000));
+    CHECK(f.eval(": ERR  1 UNKNOWN ;"));
+    CHECK(!f.eval("ERR"));
+    d = f.error();
+    CHECK(d.token == "UNKNOWN" && d.source.substr(d.offset, d.token.size()) == d.token && d.offset == 4 && d.depth == 1 && top(f, 1));
+    CHECK(!f.eval(": BROKEN 1") && f.lastError() == Error::SyntaxError);
+    CHECK(!f.eval("( unclosed") && f.lastError() == Error::SyntaxError);
+    CHECK(!f.eval("0 @") && f.lastError() == Error::MissingBackend && top(f, 0));
+    CHECK(f.add("FAIL", [](Forth&, Forth::View&) { return false; }));
+    CHECK(!f.eval("FAIL") && f.lastError() == Error::NativeFailure);
+    CHECK(f.add("CHANGE", [](Forth&, Forth::View& in) { in = "OTHER"; return true; }));
+    CHECK(!f.eval("CHANGE") && f.lastError() == Error::InvalidInput);
+    CHECK(f.add("END", [](Forth&, Forth::View& in) { in = {}; return true; }));
+    CHECK(f.eval("END UNKNOWN"));
+    CHECK(f.eval("9") && f.lastError() == Error::None && top(f, 9));
+    TinyForth<37> full;
+    CHECK(!full.eval(": NEW 1 ;") && full.lastError() == decltype(full)::Error::DictionaryFull);
+    TinyForth<38,12,16,111> nodes;
+    CHECK(!nodes.eval(": NEW 1 ;") && nodes.lastError() == decltype(nodes)::Error::NodePoolFull);
+    return true;
+}
+
+int main() {
+    return !(stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
+}

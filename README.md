@@ -80,10 +80,74 @@ jako `static constexpr char[]`. Słownik i dane są zapisywane w RAM.
 Przy `directRead` lub `directWrite` podaj w konstruktorze początek
 i wyłączną granicę wydzielonej pamięci RAM, aby włączyć alokację.
 [Przykład konfiguracji](TinyForth-reference.md#85-backend-pamięci-stm32).
-Pule słów i węzłów są niezależne, bez dynamicznej alokacji:
-`TinyForth<N, MaxName, MaxDepth, MaxNodes>`. Domyślne `TinyForth<>`
-mieści 64 nazwy i 256 węzłów (4 B na węzeł, 1024 B na pulę trie).
-Po załadowaniu biblioteki zajęte są 62 wpisy i 193 węzły, wliczając
-korzeń. Do większego programu dobierz oba limity. Szczegóły:
-[budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
+Pule słów, węzłów i stosów mają niezależne, statyczne rozmiary:
+`TinyForth<N, MaxName, MaxDepth, MaxNodes, StackSize, MaxMarks>`.
+Domyślne `TinyForth<>` mieści 80 nazw, 256 węzłów (4 B na węzeł),
+64 komórki stosu i 17 ramek z ośmioma znacznikami każda.
+Po załadowaniu biblioteki zajętych jest 67 wpisów i 213 węzłów.
+Szczegóły: [budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
 [rozmiary struktur](TinyForth-reference.md#91-rozmiary-struktur).
+
+### Rozmiar po linkowaniu: Cortex-M0 i Cortex-M33
+
+Pomiar: Arm GNU GCC 14.2.1, Thumb, `-mfloat-abi=soft`, bez LTO,
+z `--gc-sections`. Próbka używa domyślnego `TinyForth<>`, pełnego
+`TinyForth-core.fth` i programu `5 QUAD 6 SQUARE` wykonywanego porcjami
+przez `step(1)`. Tekst Forth jest w Flash. Linkowanie używa newlib
+i libgcc, ale nie libstdc++ ani własnej atrapy `std::terminate()`.
+
+| Rdzeń STM32 | Flaga | Flash ELF | Przyrost Flash | Statyczny SRAM ELF | Przyrost SRAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cortex-M0 (STM32F0) | `-Os` | 8636 | 8512 | 3604 | 3600 |
+| Cortex-M0 (STM32F0) | `-O3` | 27900 | 27600 | 3608 | 3604 |
+| Cortex-M33 (STM32H5) | `-Os` | 7116 | 6992 | 3604 | 3600 |
+| Cortex-M33 (STM32H5) | `-O3` | 23464 | 23232 | 3608 | 3604 |
+
+Sam obiekt `TinyForth<>` zajmuje 3600 B we wszystkich wariantach.
+Dodatkowe 4 B przy `-O3` wynikają z wyrównania sekcji `.bss`.
+
+Wartości w bajtach. Przyrost jest liczony względem zlinkowanego ELF-a
+z tym samym minimalnym kodem startowym, bez interpretera. Flash zawiera
+kod, stałe, tablicę konstruktorów i obraz początkowy `.data`; statyczny
+SRAM to `.data + .bss`. Nie obejmuje stosu C++, przerwań ani pamięci
+dostarczonej przez backend. To pomiar rozmiaru z ELF-a, nie czasu
+wykonania ani test na płytce.
+
+Aby odtworzyć wszystkie cztery kompilacje z toolchainem
+`arm-none-eabi` i nagłówkami C++ dla ARM:
+
+```sh
+sh tests/stm32-size.sh
+KEEP_BUILD=1 sh tests/stm32-size.sh  # zachowaj ELF-y, mapy i raporty .su
+```
+
+## Wykonanie porcjami
+
+```cpp
+using Forth = TinyForth<>;
+static Forth forth;
+static constexpr char program[] = ": DOUBLE DUP + ; 21 DOUBLE";
+
+void init() {
+    forth.start(program);
+}
+
+void task_tick() {
+    if (forth.status() == Forth::Status::Running) {
+        const auto status = forth.step(8);
+        if (status == Forth::Status::Failed) {
+            auto info = forth.error(); // kod, token, źródło, offset, głębokość
+            (void)info;
+        }
+    }
+}
+```
+
+`step(n)` wykonuje do n tokenów, zachowując ramki, pętle i dane między
+wywołaniami. `run()` kontynuuje aż do końca lub błędu; `eval(source)`
+pozostaje blokującym API zgodnym wstecznie. `cancel()` porzuca ramki,
+nie cofa danych, słownika ani stosu. Prymityw (w tym parsowanie i I/O)
+zajmuje jeden krok, ale może przetwarzać wiele znaków; nie jest to
+gwarancja czasu wykonania. Natywne `ROT`, `DEPTH`, `PICK`, `LSHIFT`
+i `RSHIFT` wykonują operacje bezpośrednio na komórkach.
+[Opis API](TinyForth-reference.md#82-metody-publiczne).

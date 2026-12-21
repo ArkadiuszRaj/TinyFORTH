@@ -1,2 +1,5 @@
 experiments
 tinyforth
+/tests/create
+/tests/trie
+/tests/execution

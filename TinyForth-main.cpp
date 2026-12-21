@@ -39,6 +39,16 @@ namespace {
     // Keep source storage stable even when new input lines are appended.
     using Sources = std::deque<std::string>;
 
+    void reportError(const Forth& forth, const char* filename = nullptr) {
+        const auto d = forth.error();
+        std::cerr << "Forth error";
+        if (filename) std::cerr << " in " << filename;
+        std::cerr << ": " << Forth::errorMessage(d.code)
+                  << " (depth " << d.depth << ", byte " << d.offset << ')';
+        if (!d.token.empty()) std::cerr << " at '" << d.token << "'";
+        std::cerr << '\n';
+    }
+
     bool repl(Forth& forth, Sources& sources) {
         std::string line;
         while (true) {
@@ -51,7 +61,7 @@ namespace {
             if (forth.eval(source))
                 std::cout << "ok\n";
             else
-                std::cerr << "Forth error\n";
+                reportError(forth);
         }
         std::cout << '\n';
         return std::cin.eof() && !std::cin.bad() && bool(std::cout);
@@ -103,7 +113,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (!forth.eval(source)) {
-            std::cerr << "Forth error in " << name << '\n';
+            reportError(forth, argv[i]);
             return 1;
         }
     }

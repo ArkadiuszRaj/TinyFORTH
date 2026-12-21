@@ -2,14 +2,14 @@
 
 Bezpośredni interpreter tekstowy Forth w C++23, przeznaczony do pracy na Linuksie oraz do integracji z mikrokontrolerami, w szczególności STM32H5.
 
-Dokument opisuje zaimplementowaną wersję TinyForth: 32 prymitywy C++, 30 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
+Dokument opisuje zaimplementowaną wersję TinyForth: 37 prymitywów C++, 30 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
 
 ## Spis treści
 
 1. [Założenia i architektura](#1-założenia-i-architektura)
 2. [Składnia i model danych](#2-składnia-i-model-danych)
 3. [Słownik i definicje słów](#3-słownik-i-definicje-słów)
-4. [Referencja 32 prymitywów](#4-referencja-32-prymitywów)
+4. [Referencja 37 prymitywów](#4-referencja-37-prymitywów)
    - [CREATE i DOES>](#create-i-does)
 5. [Sterowanie wykonaniem tekstu](#5-sterowanie-wykonaniem-tekstu)
 6. [Referencja biblioteki Forth](#6-referencja-biblioteki-forth)
@@ -30,16 +30,17 @@ Podstawowe elementy:
 | Słownik | Kompaktowe trie, indeksy 8- lub 16-bitowe |
 | Słowo natywne | Wskaźnik do funkcji C++ |
 | Słowo tekstowe | Widok `std::string_view` na treść definicji |
-| Stos danych | 64 komórki po 32 bity |
-| Wywołania | Rekursja C++ z ograniczeniem głębokości |
-| Pętle | Zmiana pozycji w buforze tekstu, znaczniki w ramce wywołania |
+| Stos danych | `StackSize` komórek po 32 bity (domyślnie 64) |
+| Wywołania | Statyczna tablica ramek, bez rekursji C++ |
+| Pętle | Zmiana pozycji w buforze tekstu, `MaxMarks` znaczników w ramce |
+| Harmonogram | `start`, `step(n)`, `run` i `cancel` |
 | Pamięć i wyjście | Funkcje dostarczane przez platformę |
 
 ### 1.1. Organizacja projektu
 
 ```mermaid
 flowchart LR
-    project["TinyForth/"] --- header["TinyForth.hpp<br/>Interpreter, słownik i 32 słowa natywne"]
+    project["TinyForth/"] --- header["TinyForth.hpp<br/>Interpreter, słownik i 37 słów natywnych"]
     project --- core["TinyForth-core.fth<br/>30 słów zdefiniowanych w Forth"]
     project --- main["TinyForth-main.cpp<br/>Obsługa plików, stdin i REPL na Linuksie"]
     project --- example["example.fth<br/>Przykładowy program"]
@@ -54,22 +55,30 @@ Schemat algorytmu zgodny z implementacją:
 
 ```mermaid
 flowchart TD
-    frame["Utwórz ramkę z buforem wejściowym<br/>i ramką wywołującą"] --> readToken["Pomiń białe znaki i pobierz token"]
-    readToken --> eof{"Koniec wejścia?"}
-    eof -->|Tak| loops{"Pozostały znaczniki pętli?"}
-    loops -->|Tak| error(["Błąd"])
-    loops -->|Nie| done(["Zakończ"])
-    eof -->|Nie| word{"Słowo w trie?"}
+    start["start: ramka źródła"] --> step["step(n): budżet tokenów"]
+    step --> unwind["Zdejmij zakończone ramki"]
+    unwind --> remain{"Pozostała ramka?"}
+    remain -->|Nie| done(["Done"])
+    remain -->|Tak| budget{"Pozostał budżet?"}
+    budget -->|Nie| paused(["Running: zachowaj kontekst"])
+    budget -->|Tak| read["Pobierz token"]
+    read --> word{"Słowo w trie?"}
     word -->|Nie| number{"Liczba?"}
-    number -->|Nie| error
+    number -->|Nie| error(["Failed: diagnostyka"])
     number -->|Tak| push["Umieść liczbę na stosie"]
     word -->|Tak| native{"Słowo natywne?"}
-    native -->|Tak| invokeNative["Wywołaj funkcję<br/>ze wskaźnikiem wejścia"]
-    native -->|Nie| body["Dla CREATE odłóż adres na stos,<br/>następnie interpretuj treść słowa"]
-    push --> readToken
-    invokeNative --> readToken
-    body --> readToken
+    native -->|Tak| invoke["Wywołaj funkcję z wejściem"]
+    native -->|Nie| body["Opcjonalnie odłóż adres danych<br/>i dodaj ramkę treści"]
+    push --> count["Odejmij jeden token od budżetu"]
+    invoke --> count
+    body --> count
+    count --> unwind
+    paused -. następne step .-> step
 ```
+
+Błędy prymitywów, limitów i niezrównoważonych znaczników kończą wykonanie
+statusem `Failed`. `run()` powtarza kroki do zakończenia, bez narzuconego limitu czasu.
+
 
 Główna pętla nie sprawdza nazw konkretnych słów: ani `:`, ani `IF`, ani `BEGIN`. Ich semantyka znajduje się w słowniku i funkcjach przypisanych do wpisów.
 
@@ -242,20 +251,31 @@ Zastępować można także słowa natywne. Nie ma oddzielnych przestrzeni nazw a
 
 ### 3.3. Wykonanie i ramki
 
-Słowo natywne otrzymuje referencję do bieżącego wejścia i może samodzielnie przesunąć jego pozycję. Słowo tekstowe jest interpretowane w nowej ramce.
+Słowo natywne otrzymuje referencję do bieżącego wejścia i może samodzielnie przesunąć jego pozycję. Słowo tekstowe dodaje ramkę do jawnego stosu w obiekcie interpretera. Nie ma rekurencyjnego wywołania interpretera w C++.
 
 ```cpp
 struct Frame {
     View input;
-    Frame* parent;
-    std::array<View, 8> marks{};
+    View source;
+    std::array<size_t, MaxMarks> marks{};
     size_t used = 0;
+    WordIndex created = 0;
 };
 ```
 
-Każda ramka ma bieżący fragment tekstu, wskaźnik do rodzica i maksymalnie osiem pozycji pętli. Stos danych jest wspólny dla wszystkich ramek. Nie ma osobnego, dostępnego z Forth stosu powrotów; wywołania obsługuje stos C++.
+Każda ramka zawiera bieżące wejście, pierwotne granice tekstu, znaczniki
+pętli jako liczbę pozostałych bajtów oraz skojarzenie niedokończonego
+`CREATE`. Zamiast pary wskaźnik/długość każdy znacznik zajmuje tylko
+jedną wartość `size_t`. Rodzicem jest poprzednia ramka w tablicy,
+więc nie trzeba przechowywać jego wskaźnika. Tablica ma `MaxDepth + 1`
+elementów (włącznie z głównym wejściem). Stos danych jest wspólny dla
+wszystkich ramek.
 
-## 4. Referencja 32 prymitywów
+Przy `step(n)` cały kontekst pozostaje w obiekcie pomiędzy wywołaniami.
+Zejście z zakończonej ramki nie zużywa tokenu. Nie ma osobnego, dostępnego
+w Forth stosu powrotów.
+
+## 4. Referencja 37 prymitywów
 
 Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
 
@@ -266,7 +286,7 @@ Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ic
 | `:` | `( -- )` | Czyta nazwę i treść do `;`, następnie definiuje słowo tekstowe. |
 | `(` | `( -- )` | Pomija znaki do pierwszego `)`. |
 | `CREATE` | `( -- )` | Pobiera nazwę z wejścia `eval`, wyrównuje `HERE` do 4 bajtów i tworzy słowo zwracające ten adres. |
-| `DOES>` | `( -- )` | Przypisuje ostatniej definicji dalszy tekst bieżącego słowa i kończy tę ramkę. |
+| `DOES>` | `( -- )` | Przypisuje słowu utworzonemu przez `CREATE` w tym wywołaniu dalszy tekst i kończy tę ramkę. |
 | `HERE` | `( -- addr )` | Bieżący adres w obszarze danych. |
 | `ALLOT` | `( n -- )` | Przesuwa `HERE` o n bajtów ze znakiem w granicach obszaru. |
 | `,` | `( x -- )` | Zapisuje komórkę pod wyrównanym `HERE` i po sukcesie dodaje 4 do `HERE`. |
@@ -311,18 +331,34 @@ A . B .
 3. Wywołanie `A` odkłada adres komórki, a `@` zastępuje go jej zawartością.
    Efekt na stosie to `( -- x )`. Ostatnia linia wypisuje `42 17`.
 
-`DOES>` wymaga wywołania w definicji
-bez aktywnych znaczników pętli w tej ramce. Ostatni wpis w słowniku musi
-pochodzić z `CREATE`. Przy wykonaniu tego wpisu interpreter odkłada adres
-i interpretuje zachowany widok tekstu. Źródło definicji musi pozostać dostępne
-również po zmianie definicji słowa tworzącego. Adres `UINT32_MAX` oznacza
-brak pola danych, ponieważ nigdy nie jest wyrównany do 4 bajtów.
+`DOES>` wymaga wywołania w definicji bez aktywnych znaczników pętli
+w tej ramce. Musi istnieć niewykorzystane skojarzenie z `CREATE` w tej
+samej instancji wykonania słowa. Pomocnik może utworzyć wpis dla swojego
+wywołującego (skojarzenie przechodzi do rodzica przy powrocie):
+
+```forth
+: HEADER CREATE , ;
+: STALA HEADER DOES> @ ;
+42 STALA A
+```
+
+`DOES>` zużywa skojarzenie. Słowo niezwiązane z wcześniejszym `CREATE`
+nie może zmienić zachowania istniejącego wpisu przez samo `DOES>`.
+Redefinicja tej samej nazwy unieważnia poprzednie skojarzenia. W razie
+błędu lub anulowania nie przechowuje się skojarzeń z porzuconych ramek.
+Jeżeli kilka niezakończonych `CREATE` przejdzie do tej samej ramki,
+obowiązuje najnowsze z nich.
+
+Przy wywołaniu utworzonego wpisu interpreter odkłada adres i interpretuje
+zachowany widok tekstu. Źródło definicji musi pozostać dostępne również
+po zmianie definicji słowa tworzącego. Adres `UINT32_MAX` oznacza brak pola
+danych, ponieważ nigdy nie jest wyrównany do 4 bajtów.
 
 Błędy nie cofają skutków wcześniejszych słów. Jeśli po `CREATE` zabraknie
 miejsca na `,`, wpis pozostanie w słowniku. Ujemne `ALLOT` może spowodować
 ponowne użycie adresów zapisanych w słowniku.
 
-### 4.2. Operacje stosowe — 4 słowa
+### 4.2. Operacje stosowe — 7 słów
 
 | Słowo | Efekt na stosie | Działanie | Przykład |
 |---|---|---|---|
@@ -330,8 +366,14 @@ ponowne użycie adresów zapisanych w słowniku.
 | `DROP` | `( a -- )` | Usuwa szczyt. | `1 2 DROP .` → 1 |
 | `SWAP` | `( a b -- b a )` | Zamienia dwie górne wartości. | `1 2 SWAP . .` → 1 2 |
 | `OVER` | `( a b -- a b a )` | Kopiuje drugą od góry wartość. | `1 2 OVER . . .` → 1 2 1 |
+| `ROT` | `( a b c -- b c a )` | Rotacja trzech górnych komórek. | `1 2 3 ROT . . .` → 1 3 2 |
+| `DEPTH` | `( -- n )` | Liczba komórek na stosie przed odłożeniem wyniku. | `1 2 DEPTH .` → 2 |
+| `PICK` | `( xu ... x0 u -- xu ... x0 xu )` | Kopiuje komórkę o indeksie u od szczytu, nie licząc samego indeksu. | `10 20 30 2 PICK .` → 10 |
 
-Niedomiar argumentów lub przepełnienie stosu (64 komórki) powoduje błąd.
+Niedomiar argumentów lub przepełnienie stosu (`StackSize` komórek)
+powoduje błąd. `PICK` sprawdza indeks przed zmianą stosu;
+`0 PICK` jest odpowiednikiem `DUP`. Prymitywy nie używają pamięci danych
+ani rekursji.
 
 ### 4.3. Arytmetyka — 4 słowa
 
@@ -346,7 +388,7 @@ Przykład bez literału ujemnego: `0 7 - 3 / .` → −2.
 
 `/` sprawdza dzielnik zero i przepełnienie INT32_MIN / −1. W razie tych błędów nie usuwa argumentów ze stosu. Pozostałe trzy operacje arytmetyczne nie zgłaszają błędu przepełnienia — wynik zawija się w obrębie 32 bitów.
 
-### 4.4. Logika bitowa — 4 słowa
+### 4.4. Logika bitowa — 6 słów
 
 | Słowo | Efekt na stosie | Działanie | Przykład |
 |---|---|---|---|
@@ -354,6 +396,12 @@ Przykład bez literału ujemnego: `0 7 - 3 / .` → −2.
 | `OR` | `( a b -- c )` | Bitowe OR. | `6 3 OR .` → 7 |
 | `XOR` | `( a b -- c )` | Bitowe XOR. | `6 3 XOR .` → 5 |
 | `INVERT` | `( a -- ~a )` | Negacja wszystkich 32 bitów. | `0 INVERT .` → −1 |
+| `LSHIFT` | `( x u -- y )` | Przesunięcie bitowe w lewo, modulo 32 bity. | `1 4 LSHIFT .` → 16 |
+| `RSHIFT` | `( x u -- y )` | Logiczne przesunięcie w prawo (uzupełnianie zerami). | `32 3 RSHIFT .` → 4 |
+
+Oba przesunięcia dopuszczają licznik od 0 do 31. Inna wartość powoduje
+`InvalidShift` bez modyfikowania stosu, unikając niezdefiniowanego
+zachowania operatorów C++.
 
 ### 4.5. Porównania — 2 słowa
 
@@ -528,11 +576,14 @@ REPEAT DROP
 
 Mechanizm nie jest pełnym analizatorem składni. Nie sprawdza w czasie definiowania poprawnego sparowania wszystkich struktur. Przykładowo brak `THEN` może zostać niezauważony, jeśli gałąź jest wykonywana i nie trzeba uruchomić skanera pomijania. `THEN` sam niczego nie waliduje, a niefortunnie użyty `WHILE` może zakończyć skan przy innym dopuszczonym zamykaczu pętli.
 
-Osiem znaczników to limit zagnieżdżonych aktywnych pętli w jednej ramce. Przy zakończeniu ramki nieusunięte znaczniki powodują błąd. Nie ma wbudowanego limitu czasu wykonania lub liczby tokenów, a więc nieskończona pętla blokuje wykonanie. Nie zaimplementowano jeszcze liczonych pętli `DO/LOOP` ani `LEAVE`, `EXIT` czy `I`.
+`MaxMarks` (domyślnie osiem) to limit aktywnych pętli w jednej ramce.
+Przy zakończeniu ramki nieusunięte znaczniki powodują błąd. `run()`
+nie narzuca limitu czasu; dla sterowania przez scheduler należy użyć
+`step(n)` i ewentualnie `cancel()`. Nie zaimplementowano jeszcze liczonych pętli `DO/LOOP` ani `LEAVE`, `EXIT` czy `I`.
 
 ## 6. Referencja biblioteki Forth
 
-Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 62 nazwy. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
 
 `CELLS` przelicza komórki na bajty, `CELL+` dodaje rozmiar jednej komórki.
 `VARIABLE` rezerwuje komórkę bez inicjalizacji, `CONSTANT` zapisuje wartość
@@ -630,7 +681,7 @@ Plik core nie jest ładowany automatycznie. Jeśli program używa `IF`, `MOD`, `
 ./tinyforth TinyForth-core.fth -i
 ```
 
-Bez argumentów program uruchamia REPL z 32 prymitywami. Końcowy argument `-i` uruchamia REPL po wykonaniu pozostałych plików. `--help` wywołane jako jedyny argument wyświetla pomoc.
+Bez argumentów program uruchamia REPL z 37 prymitywami. Końcowy argument `-i` uruchamia REPL po wykonaniu pozostałych plików. `--help` wywołane jako jedyny argument wyświetla pomoc.
 
 ```text
 forth> : SQUARE DUP * ;
@@ -647,7 +698,7 @@ forth> + .
 
 Słownik, stos danych i wydzielona pamięć zachowują stan pomiędzy liniami. Definicje oraz komentarze muszą być zamknięte w tej samej linii, a konstrukcje sterujące powinny mieć kompletne bloki w buforze danego wywołania `eval`. REPL nie akumuluje niedokończonych wielowierszowych definicji.
 
-Błędna linia powoduje komunikat `Forth error`, lecz sesja trwa dalej. Wcześniejsze udane operacje z tej samej linii **nie są cofane**. Zakończenie: Ctrl+D (EOF).
+Błędna linia powoduje komunikat `Forth error` wraz z opisem, tokenem, offsetem i głębokością, lecz sesja trwa dalej. Wcześniejsze udane operacje z tej samej linii **nie są cofane**. Zakończenie: Ctrl+D (EOF).
 
 ### 7.4. Pamięć tekstu w CLI
 
@@ -660,20 +711,24 @@ Konsekwencją jest rosnące zużycie RAM podczas długich sesji. Nawet błędne 
 ### 8.1. Parametry i typy
 
 ```cpp
-template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16,
-         size_t MaxNodes = 256>
+template<size_t N = 80, size_t MaxName = 12, size_t MaxDepth = 16,
+         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8>
 class TinyForth;
 ```
 
 | Parametr | Domyślnie | Znaczenie |
 |---|---:|---|
-| `N` | 64 | Maksymalna liczba **różnych nazw**, w tym 32 słowa natywne. |
+| `N` | 80 | Maksymalna liczba **różnych nazw**, w tym 37 słów natywnych. |
 | `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
-| `MaxDepth` | 16 | Maksymalny poziom rekursji interpretacji, od 0 w buforze głównym. |
+| `MaxDepth` | 16 | Maksymalny poziom zagnieżdżenia wywołań, od 0 w buforze głównym. |
 | `MaxNodes` | 256 | Maksymalna liczba węzłów trie, łącznie z korzeniem. |
+| `StackSize` | 64 | Liczba 32-bitowych komórek stosu danych. |
+| `MaxMarks` | 8 | Liczba znaczników pętli w każdej ramce. |
 
-Warunki statyczne: `32 <= N <= 65535`, `MaxName >= 7`,
-`89 <= MaxNodes <= 65536` (32 prymitywy zajmują 89 węzłów z korzeniem).
+Warunki statyczne: `37 <= N <= 65535`, `MaxName >= 7`,
+`111 <= MaxNodes <= 65536` (37 prymitywów zajmuje 111 węzłów z korzeniem),
+`1 <= StackSize <= UINT32_MAX`, `MaxDepth < SIZE_MAX`.
+`MaxMarks = 0` wyłącza znaczniki, a `MaxDepth = 0` pozwala tylko na poziom główny.
 `N` i `MaxNodes` są niezależnymi limitami; wyczerpanie któregokolwiek
 uniemożliwia dodanie słowa wymagającego nowych zasobów. Można dobrać je
 do rzeczywistej liczby nazw i ich wspólnych prefiksów. Program linuksowy
@@ -693,9 +748,18 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 
 | API | Wynik / znaczenie |
 |---|---|
-| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 32 prymitywy. |
+| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 37 prymitywów. |
 | `TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)` | Ustawia początek i wyłączną granicę obszaru danych. |
-| `eval(View source)` | Wykonuje dostarczony bufor tekstowy; zwraca `true` lub `false`. |
+| `start(View source)` | Rozpoczyna program bez wykonywania tokenów. Zwraca `false`, jeśli inny program jest w toku. |
+| `step(size_t n = 1)` | Wykonuje do n tokenów i zwraca `Status`. |
+| `run()` | Kontynuuje rozpoczęty program aż do zakończenia lub błędu. |
+| `run(View source)` | Rozpoczyna nowy program i wykonuje w całości; zwraca `Status`. |
+| `eval(View source)` | Zgodny wstecznie skrót: `run(source) == Status::Done`. |
+| `status() const` | `Idle`, `Running`, `Done` lub `Failed`. |
+| `cancel()` | Porzuca ramki programu, zachowuje stos danych, słownik i RAM; ustawia `Idle`. |
+| `error() const` | Szczegóły ostatniego błędu wykonania: kod, token, źródło, offset, głębokość. |
+| `lastError() const` | Sam kod ostatniego błędu wykonania. |
+| `errorMessage(Error)` | Statyczny opis kodu błędu. |
 | `add(View name, Native fn)` | Rejestruje funkcję natywną; `false` dla pustej funkcji, błędnej nazwy lub braku miejsca w słowniku. |
 | `defineText(View name, View body)` | Rejestruje tekst definicji bez kopiowania, nawet z pustą treścią. |
 | `nextToken(View& input) const` | Pobiera kolejny token i przesuwa wejście; pusty widok na końcu. |
@@ -707,17 +771,96 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 | `wordCapacity()` | Statyczna pojemność tabeli słów (`N`). |
 | `nodeCapacity()` | Statyczna pojemność puli węzłów (`MaxNodes`). |
 | `nodeSize()` | Statyczna funkcja zwracająca `sizeof(Node)` w bajtach. |
+| `stackCapacity()` | `StackSize`. |
+| `markCapacity()` | `MaxMarks`. |
+| `frameSize()` | `sizeof(Frame)` w bajtach. |
 | `directRead(Cell, Cell&, size_t)` | Statyczny backend odczytu adresu wprost. |
 | `directWrite(Cell, Cell, size_t)` | Statyczny backend zapisu adresu wprost. |
 
-Funkcja natywna zwraca `false`, gdy nie może zakończyć operacji. Wszystkie niepowodzenia są propagowane do `eval`. Nie ma wyjątków C++ generowanych przez sam interpreter, struktury szczegółowego błędu ani informacji o linii źródła.
+Funkcja natywna zwraca `false`, gdy nie może zakończyć operacji.
+Wbudowane prymitywy identyfikują błąd; dla zewnętrznej funkcji bez
+bardziej szczegółowego błędu zwracanego np. przez `pop()` używany jest
+`NativeFailure`. Nie ma wyjątków generowanych przez interpreter.
+
+#### Wykonanie porcjami
+
+```cpp
+using Forth = TinyForth<80, 12, 16, 256, 64, 8>;
+static Forth forth;
+static constexpr char program[] = ": DOUBLE DUP + ; 21 DOUBLE";
+
+void init() {
+    forth.start(program);
+}
+
+void task_tick() {
+    if (forth.status() == Forth::Status::Running) {
+        const auto status = forth.step(8);
+        if (status == Forth::Status::Failed) {
+            const auto info = forth.error();
+            // Zgłoś info.code, info.token, info.offset, info.depth.
+            (void)info;
+        }
+    }
+}
+```
+
+`step(n)` zlicza **wykonywane** tokeny: literał, słowo natywne albo
+wywołanie słowa tekstowego. Token wywołania tekstowego kosztuje jeden krok,
+a tokeny jego treści są rozliczane osobno. `step(0)` nie wykonuje nic.
+Zakończone ramki są zdejmowane bez zużywania budżetu, więc po ostatnim
+tokenie można od razu otrzymać `Done`.
+
+Prymitywy parsujące (np. `:`, `(`, `?SKIP`, `CREATE`) i funkcje
+wejścia/wyjścia wykonują się atomowo jako jeden krok; mogą odczytać wiele
+znaków lub tokenów bez oddawania sterowania. Zatem `step(n)` ogranicza
+liczbę dyspozycji, ale **nie jest twardym limitem czasu CPU**. Funkcje
+natywne i backend powinny mieć ograniczony czas działania, zależny od
+aplikacji. `run()` nie ma limitu liczby kroków.
+
+Aby rozpocząć nowy program, poprzedni musi się zakończyć albo zostać
+anulowany. `start` odrzucone podczas stanu `Running` nie zmienia kontekstu;
+`run(source)` zwraca wtedy `Failed`, a `eval(source)` — `false`,
+bez zmiany statusu i diagnostyki zawieszonego programu. Wywołania
+`start`, `run`, `step`, `cancel` z wnętrza prymitywu nie mogą
+rekurencyjnie sterować tym samym interpreterem. Anulowanie oraz błąd
+nie cofają skutków wykonanych tokenów.
+
+Całe źródło bieżącego programu musi pozostać niezmienione aż do
+zakończenia/anulowania; źródła definicji i widoki diagnostyczne muszą
+pozostać dostępne tak długo, jak są wykorzystywane. Funkcja natywna może
+przesuwać swój `View& input` po oryginalnym buforze (lub wyzerować wejście),
+ale nie może podmieniać go na inny bufor.
+
+#### Diagnostyka
+
+```cpp
+const auto status = forth.run("12 UNKNOWN");
+if (status == Forth::Status::Failed) {
+    auto info = forth.error();
+    // code == Forth::Error::UnknownWord
+    // token == "UNKNOWN", offset == 3, depth == 0
+    // source == "12 UNKNOWN"
+}
+```
+
+Offset jest liczony w bajtach od początku bieżącej ramki (dla słowa
+tekstowego — od początku jego treści, razem z białymi znakami).
+Dla błędów wewnątrz prymitywu wskazuje wywołujący go token; przy błędzie
+na końcu ramki token jest pusty. Diagnostyka nie kopiuje tekstu.
+Rozróżniane są m.in. nieznane słowo, przepełnienie liczby, stosu lub
+puli, niedomiar stosu, nieprawidłowy indeks/przesunięcie, dzielenie
+przez zero, błędna składnia/sterowanie, głębokość, adres i backend.
+Kody dotyczą wykonania programu, a samodzielne operacje publiczne
+`add`, `defineText`, `push`, `pop` nadal zwracają `bool`.
+Nowe `start` lub `cancel` zeruje diagnostykę.
 
 ### 8.3. Rozszerzenie w C++
 
 Przykład słowa natywnego, które samodzielnie czyta wejście — pomija dokładnie jeden następny token:
 
 ```cpp
-using Forth = TinyForth<64>;
+using Forth = TinyForth<>;
 
 Forth forth;
 
@@ -749,7 +892,7 @@ forth.add("SQR", [](Forth& f, Forth::View&) {
 
 extern void uart_putchar(char);
 
-using Forth = TinyForth<64>;
+using Forth = TinyForth<>;
 static Forth forth(uart_putchar);
 
 void run() {
@@ -762,14 +905,14 @@ void run() {
 
 Biblioteka nie potrzebuje HAL, systemu operacyjnego, wyjątków, RTTI ani dynamicznej alokacji wewnątrz interpretera. Korzysta ze standardowych nagłówków C++ i tablic o statycznie określonych rozmiarach. Kod użytkownika odpowiada za przechowywanie źródła, terminal UART, harmonogram wykonywania i obsługę błędów.
 
-Duże instancje najlepiej umieszczać w statycznej pamięci, a nie na małym stosie zadania. Stos C++ musi mieć zapas na ramki rekursji.
+Duże instancje najlepiej umieszczać w statycznej pamięci, a nie na małym stosie zadania. Ramki Forth są w obiekcie, a stos C++ musi pomieścić pojedyncze wywołanie prymitywu oraz funkcje backendu.
 
 ### 8.5. Backend pamięci STM32
 
 Dla zaufanej konsoli firmware można jawnie wybrać bezpośredni dostęp do adresów:
 
 ```cpp
-using Forth = TinyForth<64>;
+using Forth = TinyForth<>;
 static Forth::Cell arena[256]{};
 static const auto beginAddr = reinterpret_cast<uintptr_t>(arena);
 static Forth forth(uart_putchar, Forth::directRead, Forth::directWrite,
@@ -791,11 +934,11 @@ W oprogramowaniu wywoływanym przez zewnętrznych klientów należy zastosować 
 
 | Element | Wielkość |
 |---|---|
-| Stos danych | 64 × 4 B = 256 B |
+| Stos danych | `StackSize × 4 B` (domyślnie 256 B) |
 | Tabela węzłów trie | `MaxNodes` węzłów |
 | Tabela słów | `N + 1` wpisów |
-| Znaczniki pętli | 8 widoków tekstowych na ramkę wykonania |
-| Wywołania | Ramka C++ na poziom interpretacji |
+| Znaczniki pętli | `MaxMarks × sizeof(size_t)` na ramkę |
+| Wywołania | `(MaxDepth + 1) × frameSize()` w obiekcie |
 | Źródło definicji | Pamięć dostarczona przez użytkownika, poza obiektem interpretera |
 | Pamięć danych CLI | 65536 B, poza obiektem interpretera |
 
@@ -817,24 +960,30 @@ Dla domyślnego `TinyForth<>` sama pula trie zajmuje teraz
 czyli o 5128 B mniej (około 83%). Jest to oszczędność puli, nie całego
 interpretera, i wynika zarówno z węższych indeksów, jak i mniejszej,
 niezależnie dobieranej pojemności. Domyślna konfiguracja nie gwarantuje
-miejsca na 64 dowolne, niezależne nazwy o długości 12 bajtów.
+miejsca na 80 dowolnych, niezależnych nazw o długości 12 bajtów.
 
 Stan słownika dla dostarczonej biblioteki:
 
 | Stan | Zajęte słowa | Zajęte węzły (z korzeniem) |
 |---|---:|---:|
-| Po konstrukcji | 32 | 89 |
-| Po wczytaniu `TinyForth-core.fth` | 62 | 193 |
-| Domyślne pojemności | 64 | 256 |
+| Po konstrukcji | 37 | 111 |
+| Po wczytaniu `TinyForth-core.fth` | 67 | 213 |
+| Domyślne pojemności | 80 | 256 |
 
 Do większych programów można np. wybrać `TinyForth<96, 12, 16, 384>`
 (pula trie 384 × 6 B = 2304 B). Dla gwarancji pojemności wszystkich nazw
 niezależnie od współdzielenia prefiksów, można przyjąć `N * MaxName + 1`
 jako `MaxNodes`, o ile mieści się w limicie 65536.
 
-W pomiarze na 64-bitowym Linuksie (GCC 14.2) rozmiar całej domyślnej
-instancji `sizeof(TinyForth<>)` spadł z 8552 B do 3432 B.
-Nie jest to pomiar na STM32.
+Poprzednia wersja z rekurencją miała 3432 B na Linuksie x64 (GCC 14.2)
+bez ramek na stosie C++. W wersji krokowej obiekt zawiera również
+całą pulę ramek, większą tabelę słów i diagnostykę, dlatego porównanie
+samego `sizeof` nie uwzględnia wcześniejszego zużycia stosu.
+Rozmiary ramki i obiektu można odczytać przez `frameSize()` i `sizeof`.
+Na Linuksie x64 (GCC 14.2) pomiar wersji krokowej daje 112 B na ramkę
+i 5912 B na całą domyślną instancję. Dla typowego 32-bitowego ABI Cortex-M
+szacunek wynosi 56 B na ramkę i około 3600 B na obiekt (w tym 17 ramek =
+952 B). Nie jest to pomiar z kompilacji ARM.
 
 Rzeczywiste rozmiary `sizeof(Word)`, `nodeSize()`,
 `sizeof(TinyForth<>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników,
@@ -851,8 +1000,8 @@ dla `CREATE` ani pamięcią zajmowaną przez tekst źródłowy.
 - Brak automatycznej gospodarki pamięcią tekstu, zwalniania nazw i historii redefinicji.
 - Brak pełnego sprawdzania składni i diagnostyki z numerem linii.
 - Brak transakcyjności wykonania: stan stosu, słownika i pamięci może zostać częściowo zmieniony, jeśli późniejsze słowo zwróci błąd.
-- Brak limitu liczby kroków i mechanizmu anulowania nieskończonej pętli.
-- Jedna instancja nie jest przygotowana do równoległego wywoływania z wielu wątków lub przerwań. Nie wykonywać rekurencyjnego `eval()` z funkcji natywnej w celu obejścia limitów; publiczne `eval` rozpoczyna liczenie poziomu od zera.
+- `run()` może wykonywać nieskończoną pętlę; `step(n)` daje kontrolę nad liczbą dyspozycji, a `cancel()` pozwala porzucić program między krokami.
+- Jedna instancja nie jest przygotowana do równoległego wywoływania z wielu wątków lub przerwań. Wywołania sterujące wykonaniem z funkcji natywnej są odrzucane; prymitywy nie mogą zawieszać się w połowie wykonania.
 - REPL obsługuje kompletne definicje w pojedynczej linii, bez buforowania niedokończonych bloków tekstu.
 
 Testy przeprowadzono na Linuksie. Nie przeprowadzono testów sprzętowych na STM32H5 ani pomiarów czasu wykonania i szczytowego użycia stosu na mikrokontrolerze.
@@ -921,7 +1070,7 @@ make test
 ./tinyforth TinyForth-core.fth example.fth
 ```
 
-Makefile sprawdza wykonanie wsadowe ze stdin, utrzymanie definicji i stosu w REPL oraz dostęp do wydzielonej pamięci. Przykład projektu wypisuje 27, 625, −1 oraz sekwencję od 5 do 1.
+Makefile sprawdza wykonanie wsadowe ze stdin, utrzymanie definicji i stosu w REPL oraz dostęp do wydzielonej pamięci. `tests/execution.cpp` obejmuje kroki i wznawianie, zagnieżdżone pętle, anulowanie, skojarzenia CREATE/DOES>, limity, diagnostykę i nowe operacje CPU. `tests/trie.cpp` sprawdza też granice indeksów i źródło tylko do odczytu. Przykład projektu wypisuje 27, 625, −1 oraz sekwencję od 5 do 1.
 
 Dalsze testy przydatne podczas rozwoju: błędne tokeny i przepełnione literały, niedomiar i przepełnienie stosu, dzielenie przez zero, błędne wyrównanie pamięci, zagnieżdżone warunki i pętle, brak znacznika końca, redefinicja słów oraz zachowanie źródeł tekstowych w długiej sesji REPL.
 

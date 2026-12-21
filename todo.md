@@ -1,12 +1,11 @@
 # TinyForth — dalszy rozwój
 
-Interpreter ma 32 prymitywy C++ i 30 słów w bibliotece podstawowej.
-Źródło może pozostawać w FLASH. Słownik i dane wymagają RAM.
+Interpreter ma 37 prymitywów C++ i 30 słów w bibliotece podstawowej.
+Źródło może pozostawać w FLASH. Słownik, ramki i dane wymagają RAM.
 
 ## Sprawdzone eksperymentalnie
 
-Rozszerzenia pozostają w katalogu [experiments](experiments/README.md).
-Część dotycząca pamięci danych trafiła do interpretera i biblioteki.
+Poniższe próby z wcześniejszych wersji pozostają historyczne; katalog eksperymentów nie jest częścią bieżącego repozytorium.
 
 - [x] ROT i -ROT z jedną komórką pomocniczą.
 - [x] ROT bez pamięci danych, z wykorzystaniem rekurencji i rozgałęzień.
@@ -26,26 +25,34 @@ Część dotycząca pamięci danych trafiła do interpretera i biblioteki.
 - [x] Testy z niemodyfikowalnym źródłem i symulowanym obszarem RAM.
 - [ ] Sprawdzić na STM32 z kodem w FLASH i wydzieloną tablicą danych w RAM.
 
+## Rdzeń krokowy
+
+- [x] Jawny stos ramek i znaczniki jako pojedyncze indeksy.
+- [x] Konfigurowalny stos danych i liczba znaczników.
+- [x] `start`, `step`, `run`, `cancel` i diagnostyka.
+- [x] Lokalne skojarzenie `CREATE` / `DOES>`, także przez pomocniki.
+- [x] Natywne `ROT`, `DEPTH`, `PICK`, `LSHIFT`, `RSHIFT`.
+- [ ] Zmierzyć rozmiar kodu, ramki, obiektu i czas kroku na STM32H5.
+
 ## Przed włączeniem rozszerzeń do biblioteki
 
 - [ ] Wybrać słowa do biblioteki podstawowej. Domyślne TinyForth<> ma po
-      załadowaniu biblioteki 2 wolne wpisy. Wersja linuksowa ma 256
+      załadowaniu biblioteki 13 wolnych wpisów (i 43 wolne węzły). Wersja linuksowa ma 256
       wpisów łącznie.
 - [ ] Ustalić zakresy pamięci roboczej dla każdej platformy. Eksperyment
       rezerwuje bajty 64000–65535 linuksowej pamięci wirtualnej. Nie używać
       tych adresów bezpośrednio na STM32.
-- [ ] Dodać kontrolę indeksów PICK i ROLL
+- [ ] Dodać kontrolę indeksów eksperymentalnego ROLL
       oraz sprawdzić stan stosu pętli po błędzie.
-- [ ] Zmierzyć zużycie stosu C++ na STM32 dla wersji rekurencyjnej ROT.
+- [ ] Zmierzyć szczytowe użycie stosu C++ przy najdłuższych operacjach natywnych.
 
-## Powtarzanie prób
+## Powtarzanie testów
 
 ```sh
 make test
-python3 experiments/check.py
-./tinyforth TinyForth-core.fth experiments/limits.fth -i
+./tinyforth TinyForth-core.fth -i
 ```
 
-Wynik wyjściowy obejmuje 379 zaliczonych przypadków i 3 potwierdzone
-oczekiwane błędy. Pliki źródłowe to [limits.fth](experiments/limits.fth),
-[rot-no-ram.fth](experiments/rot-no-ram.fth) i [check.py](experiments/check.py).
+Testy w `tests/create.cpp`, `tests/trie.cpp` i `tests/execution.cpp`
+sprawdzają podstawowe słowa, limity, niemodyfikowalne źródło,
+wznawianie programu i obsługę błędów.

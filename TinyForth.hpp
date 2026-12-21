@@ -7,8 +7,8 @@
 
 // Text interpreter. Buffers containing definitions must remain alive
 // and unchanged for the lifetime of those definitions.
-template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16,
-         size_t MaxNodes = 256>
+template<size_t N = 80, size_t MaxName = 12, size_t MaxDepth = 16,
+         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8>
 class TinyForth {
 public:
     using Cell = uint32_t;
@@ -17,6 +17,48 @@ public:
     using Emit = void (*)(char);
     using Read = bool (*)(Cell address, Cell& value, size_t bytes);
     using Write = bool (*)(Cell address, Cell value, size_t bytes);
+
+    enum class Status : uint8_t { Idle, Running, Done, Failed };
+    enum class Error : uint8_t {
+        None, UnknownWord, NumberOverflow, StackUnderflow, StackOverflow,
+        InvalidIndex, InvalidShift, DivisionByZero, ArithmeticOverflow,
+        InvalidName, DictionaryFull, NodePoolFull, SyntaxError,
+        InvalidControlFlow, InvalidInput, MarkOverflow, DepthLimit, InvalidAddress,
+        MissingBackend, BackendFailure, NativeFailure
+    };
+    struct Diagnostic {
+        Error code = Error::None;
+        View token{};
+        View source{}; // Original source/body containing the token.
+        size_t offset = 0; // Byte offset in the currently executing source/body.
+        size_t depth = 0;  // 0 = top-level source.
+    };
+    static constexpr const char* errorMessage(Error error) {
+        switch (error) {
+        case Error::None: return "no error";
+        case Error::UnknownWord: return "unknown word";
+        case Error::NumberOverflow: return "number overflow";
+        case Error::StackUnderflow: return "stack underflow";
+        case Error::StackOverflow: return "stack overflow";
+        case Error::InvalidIndex: return "invalid stack index";
+        case Error::InvalidShift: return "invalid shift count";
+        case Error::DivisionByZero: return "division by zero";
+        case Error::ArithmeticOverflow: return "arithmetic overflow";
+        case Error::InvalidName: return "invalid name";
+        case Error::DictionaryFull: return "word pool full";
+        case Error::NodePoolFull: return "node pool full";
+        case Error::SyntaxError: return "syntax error";
+        case Error::InvalidControlFlow: return "invalid control flow";
+        case Error::InvalidInput: return "native word replaced its input buffer";
+        case Error::MarkOverflow: return "too many loop marks";
+        case Error::DepthLimit: return "call depth limit";
+        case Error::InvalidAddress: return "invalid address or data range";
+        case Error::MissingBackend: return "missing backend";
+        case Error::BackendFailure: return "backend rejected access";
+        case Error::NativeFailure: return "native word failed";
+        }
+        return "unknown error";
+    }
 
     explicit TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)
         : TinyForth(out, rd, wr, 0, (rd == directRead || wr == directWrite) ? 0 : 65536) {}
@@ -27,7 +69,7 @@ public:
           base(dataBegin), here(dataBegin), limit(dataEnd) {
         // Words that read the input on their own.
         add(":", [](TinyForth& f, View& in) { return f.colon(in); });
-        add("(", [](TinyForth&, View& in) { return skipParen(in); });
+        add("(", [](TinyForth& f, View& in) { return skipParen(in) || f.fail(Error::SyntaxError); });
 
         add("CREATE", [](TinyForth& f, View&) { return f.create(); });
         add("DOES>", [](TinyForth& f, View& in) { return f.does(in); });
@@ -37,20 +79,37 @@ public:
 
         // Stack primitives.
         add("DUP", [](TinyForth& f, View&) {
-            return f.sp && f.push(f.stack[f.sp - 1]);
+            return f.sp ? f.push(f.stack[f.sp - 1]) : f.fail(Error::StackUnderflow);
         });
         add("DROP", [](TinyForth& f, View&) {
             Cell x; return f.pop(x);
         });
         add("SWAP", [](TinyForth& f, View&) {
-            if (f.sp < 2) return false;
+            if (f.sp < 2) return f.fail(Error::StackUnderflow);
             const auto x = f.stack[f.sp - 1];
             f.stack[f.sp - 1] = f.stack[f.sp - 2];
             f.stack[f.sp - 2] = x;
             return true;
         });
         add("OVER", [](TinyForth& f, View&) {
-            return f.sp >= 2 && f.push(f.stack[f.sp - 2]);
+            return f.sp >= 2 ? f.push(f.stack[f.sp - 2]) : f.fail(Error::StackUnderflow);
+        });
+
+        add("ROT", [](TinyForth& f, View&) {
+            if (f.sp < 3) return f.fail(Error::StackUnderflow);
+            const auto x = f.stack[f.sp - 3];
+            f.stack[f.sp - 3] = f.stack[f.sp - 2];
+            f.stack[f.sp - 2] = f.stack[f.sp - 1];
+            f.stack[f.sp - 1] = x;
+            return true;
+        });
+        add("DEPTH", [](TinyForth& f, View&) { return f.push(static_cast<Cell>(f.sp)); });
+        add("PICK", [](TinyForth& f, View&) {
+            if (!f.sp) return f.fail(Error::StackUnderflow);
+            const Cell index = f.stack[f.sp - 1];
+            if (index >= f.sp - 1) return f.fail(Error::InvalidIndex);
+            f.stack[f.sp - 1] = f.stack[f.sp - 2 - index];
+            return true;
         });
 
         // Arithmetic and logical primitives.
@@ -61,16 +120,18 @@ public:
         add("AND", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a & b; }); });
         add("OR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a | b; }); });
         add("XOR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a ^ b; }); });
+        add("LSHIFT", [](TinyForth& f, View&) { return f.shift(false); });
+        add("RSHIFT", [](TinyForth& f, View&) { return f.shift(true); });
         add("INVERT", [](TinyForth& f, View&) {
-            if (!f.sp) return false;
+            if (!f.sp) return f.fail(Error::StackUnderflow);
             f.stack[f.sp - 1] = ~f.stack[f.sp - 1]; return true;
         });
         add("0=", [](TinyForth& f, View&) {
-            if (!f.sp) return false;
+            if (!f.sp) return f.fail(Error::StackUnderflow);
             auto& x = f.stack[f.sp - 1]; x = x == 0 ? ~Cell{0} : 0; return true;
         });
         add("0<", [](TinyForth& f, View&) {
-            if (!f.sp) return false;
+            if (!f.sp) return f.fail(Error::StackUnderflow);
             auto& x = f.stack[f.sp - 1]; x = x & 0x80000000u ? ~Cell{0} : 0; return true;
         });
 
@@ -89,7 +150,8 @@ public:
         // Optional character output.
         add("EMIT", [](TinyForth& f, View&) {
             Cell x;
-            if (!f.output || !f.pop(x)) return false;
+            if (!f.output) return f.fail(Error::MissingBackend);
+            if (!f.pop(x)) return false;
             f.output(static_cast<char>(x));
             return true;
         });
@@ -99,7 +161,83 @@ public:
 
     bool add(View name, Native fn) { return fn && define(name, {fn, {}}); }
     bool defineText(View name, View body) { return define(name, {nullptr, body}); }
-    bool eval(View source) { return interpret(source, 0); }
+
+    // Starting a new program preserves the dictionary, data stack and RAM.
+    // An unfinished program must be completed or explicitly cancelled first.
+    bool start(View source) {
+        if (state == Status::Running || executing) return false;
+        diagnostic = {};
+        pendingError = Error::None;
+        frameCount = 0;
+        enter(source);
+        state = Status::Running;
+        return true;
+    }
+    Status status() const { return state; }
+    Diagnostic error() const { return diagnostic; }
+    Error lastError() const { return diagnostic.code; }
+
+    bool cancel() {
+        if (executing) return false;
+        frameCount = 0;
+        state = Status::Idle;
+        diagnostic = {};
+        pendingError = Error::None;
+        return true;
+    }
+
+    // Count dispatched tokens, not raw tokens consumed by a parsing primitive.
+    // End-of-frame unwinding is free. step(0) does not advance the program.
+    Status step(size_t budget = 1) {
+        if (executing) return Status::Failed; // No re-entrant execution.
+        if (state != Status::Running || !budget) return state;
+        executing = true;
+        while (budget && finishFrames()) {
+            auto& frame = frames[frameCount - 1];
+            const size_t level = frameCount - 1;
+            const Token t = scan(frame.input);
+            const size_t offset = frame.source.size() - frame.input.size() - t.text.size();
+            pendingError = Error::None;
+            bool ok;
+            if (t.word) {
+                const Word w = words[t.word];
+                if (w.native) {
+                    ok = w.native(*this, frame.input);
+                    // A parsing native may consume a suffix, not substitute a
+                    // different source. Normalize an empty view to its end.
+                    if (ok && frame.input.empty())
+                        frame.input = frame.source.substr(frame.source.size());
+                    else if (ok && (frame.input.size() > frame.source.size() ||
+                             frame.input.data() != frame.source.data() +
+                                                   (frame.source.size() - frame.input.size())))
+                        ok = fail(Error::InvalidInput);
+                }
+                else if (!w.body.empty() && frameCount == frames.size())
+                    ok = fail(Error::DepthLimit);
+                else {
+                    ok = w.data == UINT32_MAX || push(w.data);
+                    if (ok && !w.body.empty()) enter(w.body);
+                }
+            } else if (t.numeric) ok = push(t.value);
+            else ok = fail(t.overflow ? Error::NumberOverflow : Error::UnknownWord);
+            if (!ok) {
+                stopWithError(pendingError == Error::None ? Error::NativeFailure : pendingError,
+                              t.text, frame.source, offset, level);
+                break;
+            }
+            --budget;
+        }
+        if (state == Status::Running) finishFrames();
+        executing = false;
+        return state;
+    }
+    Status run() {
+        if (executing) return Status::Failed;
+        while (state == Status::Running) step(SIZE_MAX);
+        return state;
+    }
+    Status run(View source) { return start(source) ? run() : Status::Failed; }
+    bool eval(View source) { return run(source) == Status::Done; }
 
     // Explicit, unrestricted 32-bit address backend for a trusted MCU console.
     // Invalid/unmapped or prohibited peripheral accesses may trigger a fault.
@@ -126,12 +264,12 @@ public:
     View nextToken(View& input) const { return scan(input).text; }
 
     bool push(Cell v) {
-        if (sp == stack.size()) return false;
+        if (sp == stack.size()) return fail(Error::StackOverflow);
         stack[sp++] = v;
         return true;
     }
     bool pop(Cell& v) {
-        if (!sp) return false;
+        if (!sp) return fail(Error::StackUnderflow);
         v = stack[--sp];
         return true;
     }
@@ -141,12 +279,17 @@ public:
     static constexpr size_t wordCapacity() { return N; }
     static constexpr size_t nodeCapacity() { return MaxNodes; }
     static constexpr size_t nodeSize() { return sizeof(Node); }
+    static constexpr size_t stackCapacity() { return StackSize; }
+    static constexpr size_t markCapacity() { return MaxMarks; }
+    static constexpr size_t frameSize() { return sizeof(Frame); }
 
 private:
-    // The built-ins occupy 32 words and 89 nodes (including the root).
-    static_assert(N >= 32 && N <= 65535);
+    // The built-ins occupy 37 words; 111 nodes (including the root).
+    static_assert(N >= 37 && N <= 65535);
     static_assert(MaxName >= 7);
-    static_assert(MaxNodes >= 89 && MaxNodes <= 65536);
+    static_assert(MaxNodes >= 111 && MaxNodes <= 65536);
+    static_assert(StackSize > 0 && StackSize <= UINT32_MAX);
+    static_assert(MaxDepth < SIZE_MAX);
     // Node index 0 is the root / null link; word index 0 means no word.
     using NodeIndex = std::conditional_t<(MaxNodes <= 256), uint8_t, uint16_t>;
     using WordIndex = std::conditional_t<(N <= 255), uint8_t, uint16_t>;
@@ -160,20 +303,16 @@ private:
         WordIndex word = 0;
         char ch = 0;
     };
-    struct Token { View text; WordIndex word; bool numeric; Cell value; };
+    struct Token { View text; WordIndex word; bool numeric, overflow; Cell value; };
     struct Frame {
         View input;
-        Frame* parent;
-        std::array<View, 8> marks{};
+        View source; // Original bounds, also used to restore marks and diagnose.
+        std::array<size_t, MaxMarks> marks{}; // Remaining bytes; end is invariant.
         size_t used = 0;
-    };
-    struct FrameGuard {
-        Frame*& active;
-        Frame* previous;
-        ~FrameGuard() { active = previous; }
+        WordIndex created = 0; // Unconsumed CREATE in this invocation/subcalls.
     };
 
-    std::array<Cell, 64> stack{};
+    std::array<Cell, StackSize> stack{};
     size_t sp = 0;
     std::array<Node, MaxNodes> nodes{};
     std::array<Word, N + 1> words{};
@@ -181,9 +320,52 @@ private:
     Emit output;
     Read read;
     Write write;
-    Frame* active = nullptr;
     Cell base, here, limit; // Backend addresses, limit is exclusive.
-    WordIndex latest = 0;
+    std::array<Frame, MaxDepth + 1> frames{};
+    size_t frameCount = 0;
+    Status state = Status::Idle;
+    bool executing = false;
+    Error pendingError = Error::None;
+    Diagnostic diagnostic{};
+
+    bool fail(Error error) {
+        pendingError = error;
+        return false;
+    }
+    void stopWithError(Error code, View token, View source, size_t offset, size_t depth) {
+        diagnostic = {code, token, source, offset, depth};
+        frameCount = 0;
+        state = Status::Failed;
+    }
+    void enter(View source) {
+        auto& frame = frames[frameCount++];
+        frame.input = source;
+        frame.source = source;
+        frame.used = 0;
+        frame.created = 0;
+    }
+    static void skipWhite(View& source) {
+        while (!source.empty() && white(source.front())) source.remove_prefix(1);
+    }
+    bool finishFrames() {
+        while (frameCount) {
+            auto& frame = frames[frameCount - 1];
+            skipWhite(frame.input);
+            if (!frame.input.empty()) return true;
+            if (frame.used) {
+                stopWithError(Error::InvalidControlFlow, frame.input, frame.source,
+                              frame.source.size(), frameCount - 1);
+                return false;
+            }
+            const auto created = frame.created;
+            --frameCount;
+            // A helper may CREATE for its caller; a completed DOES> consumes
+            // that association, so unrelated later calls cannot steal it.
+            if (frameCount && created) frames[frameCount - 1].created = created;
+        }
+        state = Status::Done;
+        return false;
+    }
 
     static bool white(char c) { return static_cast<unsigned char>(c) <= ' '; }
     NodeIndex child(NodeIndex node, char ch) const {
@@ -194,9 +376,9 @@ private:
         return 0;
     }
 
-    bool define(View name, Word word) {
-        if (name.empty() || name.size() > MaxName) return false;
-        for (char ch : name) if (white(ch)) return false;
+    WordIndex define(View name, Word word) {
+        if (name.empty() || name.size() > MaxName) return fail(Error::InvalidName);
+        for (char ch : name) if (white(ch)) return fail(Error::InvalidName);
 
         // Find the existing prefix and the insertion point in its sorted
         // sibling list. Do not modify the trie until both pools have room.
@@ -214,13 +396,16 @@ private:
             node = next;
         }
         if (matched == name.size() && nodes[node].word) {
-            latest = nodes[node].word;
-            words[latest] = word;
-            return true;
+            const auto id = nodes[node].word;
+            // Redefinition invalidates any pending CREATE referring to this slot.
+            for (size_t i = 0; i < frameCount; ++i)
+                if (frames[i].created == id) frames[i].created = 0;
+            words[id] = word;
+            return id;
         }
 
-        if (usedWords == N || name.size() - matched > MaxNodes - nextNode)
-            return false;
+        if (usedWords == N) return fail(Error::DictionaryFull);
+        if (name.size() - matched > MaxNodes - nextNode) return fail(Error::NodePoolFull);
 
         // Only the first new node has siblings. The rest form a new chain.
         for (; matched < name.size(); ++matched) {
@@ -231,16 +416,16 @@ private:
             node = i;
             prev = next = 0;
         }
-        latest = nodes[node].word = static_cast<WordIndex>(++usedWords);
-        words[latest] = word;
-        return true;
+        const auto id = nodes[node].word = static_cast<WordIndex>(++usedWords);
+        words[id] = word;
+        return id;
     }
 
     // One pass over characters: follow the trie and recognize unsigned decimal.
     Token scan(View& src) const {
-        while (!src.empty() && white(src.front())) src.remove_prefix(1);
+        skipWhite(src);
         NodeIndex node = 0;
-        bool match = true, numeric = true;
+        bool match = true, numeric = true, overflow = false;
         Cell value = 0;
         size_t len = 0;
 
@@ -252,60 +437,44 @@ private:
             }
             if (ch >= '0' && ch <= '9') {
                 const Cell d = static_cast<Cell>(ch - '0');
-                if (value > (UINT32_MAX - d) / 10u) numeric = false;
-                else value = value * 10u + d;
+                if (value > (UINT32_MAX - d) / 10u) overflow = true;
+                else if (!overflow) value = value * 10u + d;
             } else numeric = false;
         }
 
         Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
-                numeric && len != 0, value};
+                numeric && !overflow && len != 0, numeric && overflow, value};
         src.remove_prefix(len);
         return t;
     }
 
-    // The entire interpreter: it has no knowledge of any particular word.
-    bool interpret(View src, size_t level) {
-        if (level > MaxDepth) return false;
-        Frame frame{src, active};
-        FrameGuard guard{active, active};
-        active = &frame;
-        while (true) {
-            const Token t = scan(frame.input);
-            if (t.text.empty()) return frame.used == 0;
-            if (t.word) {
-                const Word w = words[t.word];
-                if (w.native) {
-                    if (!w.native(*this, frame.input)) return false;
-                } else {
-                    if (w.data != UINT32_MAX && !push(w.data)) return false;
-                    if (!w.body.empty() && !interpret(w.body, level + 1)) return false;
-                }
-            }
-            else if (t.numeric) {
-                if (!push(t.value)) return false;
-            }
-            else return false;
-        }
-    }
-
     // MARK and ?BACK operate on the calling word's input, not their wrapper.
-    Frame* caller() const { return active ? active->parent : nullptr; }
+    Frame* caller() { return frameCount > 1 ? &frames[frameCount - 2] : nullptr; }
     bool mark() {
         auto* p = caller();
-        if (!p || p->used == p->marks.size()) return false;
-        p->marks[p->used++] = p->input;
+        if (!p) return fail(Error::InvalidControlFlow);
+        if (p->used == p->marks.size()) return fail(Error::MarkOverflow);
+        p->marks[p->used++] = p->input.size();
         return true;
     }
     bool back() {
         auto* p = caller();
-        if (!p || !p->used || !sp) return false;
-        if (stack[--sp]) p->input = p->marks[p->used - 1];
-        else --p->used;
+        if (!p || !p->used) return fail(Error::InvalidControlFlow);
+        if (!sp) return fail(Error::StackUnderflow);
+        if (stack[--sp]) {
+            const size_t remaining = p->marks[p->used - 1];
+            // Avoid string_view::substr's out-of-range C++ runtime path.
+            if (remaining > p->source.size())
+                return fail(Error::InvalidControlFlow);
+            p->input = p->source;
+            p->input.remove_prefix(p->source.size() - remaining);
+        } else --p->used;
         return true;
     }
     bool unmark() {
         auto* p = caller();
-        if (!p || !p->used || !sp) return false;
+        if (!p || !p->used) return fail(Error::InvalidControlFlow);
+        if (!sp) return fail(Error::StackUnderflow);
         if (stack[--sp]) --p->used;
         return true;
     }
@@ -319,23 +488,24 @@ private:
         const auto middle = nextToken(spec);
         std::array<View, 4> closers{};
         size_t count = 0;
-        if (opener.empty() || middle.empty()) return false;
+        if (opener.empty() || middle.empty()) return fail(Error::SyntaxError);
         for (;;) {
             auto t = nextToken(spec);
             if (t == "|") break;
-            if (t.empty() || count == closers.size()) return false;
+            if (t.empty() || count == closers.size()) return fail(Error::SyntaxError);
             closers[count++] = t;
         }
         auto* p = caller();
-        if (!p || !count || !sp) return false;
+        if (!p || !count) return fail(Error::InvalidControlFlow);
+        if (!sp) return fail(Error::StackUnderflow);
         if (!stack[--sp]) return true;
 
         size_t nesting = 0;
         for (;;) {
             const auto t = nextToken(p->input);
-            if (t.empty()) return false;
+            if (t.empty()) return fail(Error::SyntaxError);
             if (t == "(") {
-                if (!skipParen(p->input)) return false;
+                if (!skipParen(p->input)) return fail(Error::SyntaxError);
                 continue;
             }
             if (t == opener) { ++nesting; continue; }
@@ -353,38 +523,43 @@ private:
 
     bool create() {
         // Even nested helpers parse the name from the original input.
-        auto* source = active;
-        while (source->parent) source = source->parent;
         const Cell padding = (0u - here) & 3u;
-        if (base >= limit || here > limit || padding > limit - here) return false;
-        const auto name = nextToken(source->input);
-        if (!define(name, {nullptr, {}, here + padding})) return false;
+        if (base >= limit || here > limit || padding > limit - here)
+            return fail(Error::InvalidAddress);
+        const auto name = nextToken(frames[0].input);
+        const auto id = define(name, {nullptr, {}, here + padding});
+        if (!id) return false;
         here += padding;
+        frames[frameCount - 1].created = id;
         return true;
     }
 
     bool does(View& input) {
-        if (!caller() || active->used || !latest || words[latest].data == UINT32_MAX)
-            return false;
-        // Share the remaining text (possibly in FLASH) with the new word.
-        words[latest].body = input;
-        input = {};
+        auto& frame = frames[frameCount - 1];
+        const auto id = frame.created;
+        if (!caller() || frame.used || !id || words[id].data == UINT32_MAX)
+            return fail(Error::InvalidControlFlow);
+        // Share the remaining text (possibly in FLASH) with this invocation's word.
+        words[id].body = input;
+        frame.created = 0;
+        input.remove_prefix(input.size());
         return true;
     }
 
     bool allot() {
-        if (!sp) return false;
+        if (!sp) return fail(Error::StackUnderflow);
         const int64_t next = int64_t(here) + static_cast<int32_t>(stack[sp - 1]);
-        if (next < base || next > limit) return false;
+        if (next < base || next > limit) return fail(Error::InvalidAddress);
         here = static_cast<Cell>(next);
         --sp;
         return true;
     }
 
     bool comma() {
-        if (!sp || !write || (here & 3u) || here > limit || limit - here < 4)
-            return false;
-        if (!write(here, stack[sp - 1], 4)) return false;
+        if (!sp) return fail(Error::StackUnderflow);
+        if (!write) return fail(Error::MissingBackend);
+        if ((here & 3u) || here > limit || limit - here < 4) return fail(Error::InvalidAddress);
+        if (!write(here, stack[sp - 1], 4)) return fail(Error::BackendFailure);
         here += 4;
         --sp;
         return true;
@@ -393,17 +568,17 @@ private:
     // Implementation of ":" -- the same status as any other native word.
     bool colon(View& input) {
         const auto name = nextToken(input);
-        if (name.empty()) return false;
+        if (name.empty()) return fail(Error::InvalidName);
         const auto body = input;
         while (true) {
             const auto t = nextToken(input);
-            if (t.empty() || t == ":") return false; // no nested definitions
+            if (t.empty() || t == ":") return fail(Error::SyntaxError); // no nested definitions
             if (t == ";") {
                 const auto n = static_cast<size_t>(t.data() - body.data());
                 return defineText(name, body.substr(0, n));
             }
             // Ignore terminators in comments; comments remain in the body.
-            if (t == "(" && !skipParen(input)) return false;
+            if (t == "(" && !skipParen(input)) return fail(Error::SyntaxError);
         }
     }
 
@@ -415,42 +590,54 @@ private:
     }
     // Signed cell division, truncated toward zero. Reject division faults.
     bool divide() {
-        if (sp < 2) return false;
+        if (sp < 2) return fail(Error::StackUnderflow);
         const auto a = static_cast<int32_t>(stack[sp - 2]);
         const auto b = static_cast<int32_t>(stack[sp - 1]);
-        if (b == 0 || (a == INT32_MIN && b == -1)) return false;
+        if (b == 0) return fail(Error::DivisionByZero);
+        if (a == INT32_MIN && b == -1) return fail(Error::ArithmeticOverflow);
         stack[sp - 2] = static_cast<Cell>(a / b);
+        --sp;
+        return true;
+    }
+    bool shift(bool right) {
+        if (sp < 2) return fail(Error::StackUnderflow);
+        const Cell count = stack[sp - 1];
+        if (count >= 32) return fail(Error::InvalidShift);
+        auto& value = stack[sp - 2];
+        value = right ? value >> count : value << count;
         --sp;
         return true;
     }
     bool memory(bool store, size_t bytes) {
         if (store) {
-            if (!write || sp < 2) return false;
+            if (sp < 2) return fail(Error::StackUnderflow);
+            if (!write) return fail(Error::MissingBackend);
             const auto address = stack[sp - 1];
             auto value = stack[sp - 2];
-            if (bytes == 4 && (address & 3u)) return false;
+            if (bytes == 4 && (address & 3u)) return fail(Error::InvalidAddress);
             if (bytes == 1) value &= 0xffu;
-            if (!write(address, value, bytes)) return false;
+            if (!write(address, value, bytes)) return fail(Error::BackendFailure);
             sp -= 2;
         } else {
-            if (!read || !sp) return false;
+            if (!sp) return fail(Error::StackUnderflow);
+            if (!read) return fail(Error::MissingBackend);
             const auto address = stack[sp - 1];
-            if (bytes == 4 && (address & 3u)) return false;
+            if (bytes == 4 && (address & 3u)) return fail(Error::InvalidAddress);
             Cell value;
-            if (!read(address, value, bytes)) return false;
+            if (!read(address, value, bytes)) return fail(Error::BackendFailure);
             stack[sp - 1] = bytes == 1 ? value & 0xffu : value;
         }
         return true;
     }
 
     template<class Op> bool binary(Op op) {
-        if (sp < 2) return false;
+        if (sp < 2) return fail(Error::StackUnderflow);
         stack[sp - 2] = op(stack[sp - 2], stack[sp - 1]);
         --sp;
         return true;
     }
-    bool printWords() const {
-        if (!output) return false;
+    bool printWords() {
+        if (!output) return fail(Error::MissingBackend);
         std::array<NodeIndex, MaxName> path;
         size_t depth = 0;
         bool first = true;
@@ -471,7 +658,8 @@ private:
 
     bool printNumber() {
         Cell value;
-        if (!output || !pop(value)) return false;
+        if (!output) return fail(Error::MissingBackend);
+        if (!pop(value)) return false;
         if (value & 0x80000000u) {
             output('-');
             value = Cell{0} - value;

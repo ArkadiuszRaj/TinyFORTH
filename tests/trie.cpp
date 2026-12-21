@@ -18,15 +18,15 @@ static std::string printed;
 static void emit(char ch) { printed += ch; }
 
 static bool smallPools() {
-    using Forth = TinyForth<34, 12, 16, 91>;
+    using Forth = TinyForth<39, 12, 16, 113>;
     static_assert(Forth::nodeSize() == 4);
     Forth f(emit);
-    CHECK(f.wordCount() == 32 && f.nodeCount() == 89);
+    CHECK(f.wordCount() == 37 && f.nodeCount() == 111);
     CHECK(!f.defineText("YZA", "3")); // Would need three nodes; only two remain.
-    CHECK(f.wordCount() == 32 && f.nodeCount() == 89);
+    CHECK(f.wordCount() == 37 && f.nodeCount() == 111);
     CHECK(!f.eval("YZA"));
     CHECK(f.eval(": YZ 2 ;"));
-    CHECK(f.nodeCount() == 91 && f.wordCount() == 33);
+    CHECK(f.nodeCount() == 113 && f.wordCount() == 38);
     CHECK(!f.eval("Y")); // The prefix isn't yet a word.
     CHECK(!f.defineText("YX", "3"));
     CHECK(f.eval(": Y 1 ; Y YZ") && top(f, 2) && top(f, 1));
@@ -34,16 +34,16 @@ static bool smallPools() {
     CHECK(f.eval(": Y 4 ; Y") && top(f, 4));
     CHECK(!f.defineText("Z", "1"));
     CHECK(f.eval("WORDS"));
-    CHECK(printed == "! ( * + , - . / 0< 0= : ?BACK ?SKIP ?UNMARK @ ALLOT AND C! C@ CREATE DOES> DROP DUP EMIT HERE INVERT MARK OR OVER SWAP WORDS XOR Y YZ\n");
+    CHECK(printed == "! ( * + , - . / 0< 0= : ?BACK ?SKIP ?UNMARK @ ALLOT AND C! C@ CREATE DEPTH DOES> DROP DUP EMIT HERE INVERT LSHIFT MARK OR OVER PICK ROT RSHIFT SWAP WORDS XOR Y YZ\n");
 
-    TinyForth<32> fullWords;
+    TinyForth<37> fullWords;
     CHECK(!fullWords.defineText("ZZZ", "1"));
-    CHECK(fullWords.nodeCount() == 89 && fullWords.wordCount() == 32);
+    CHECK(fullWords.nodeCount() == 111 && fullWords.wordCount() == 37);
     CHECK(fullWords.eval(": DUP 42 ; DUP") && top(fullWords, 42));
     // Both failed attempts must leave dictionary capacity unchanged.
     CHECK(!fullWords.defineText("", ""));
     CHECK(!fullWords.defineText("Bad Name", ""));
-    CHECK(fullWords.nodeCount() == 89);
+    CHECK(fullWords.nodeCount() == 111);
     return true;
 }
 
@@ -101,10 +101,13 @@ static bool readonlySource() {
     CHECK(mprotect(page, sizeof program, PROT_READ) == 0);
     {
         TinyForth<> f;
-        CHECK(f.eval({static_cast<const char*>(page), sizeof program - 1}));
-        CHECK(top(f, 8) && top(f, 4)); // Redefinition must also update latest.
+        CHECK(f.start({static_cast<const char*>(page), sizeof program - 1}));
+        auto status = f.step(1);
+        while (status == TinyForth<>::Status::Running) status = f.step(1);
+        CHECK(status == TinyForth<>::Status::Done);
+        CHECK(top(f, 8) && top(f, 4)); // Redefinition must associate this invocation.
         CHECK(f.eval("A") && top(f, 8)); // DOES> still references the source.
-        CHECK(f.wordCount() == 34 && f.depth() == 0);
+        CHECK(f.wordCount() == 39 && f.depth() == 0);
     }
     CHECK(munmap(page, sizeof program) == 0);
     return true;

@@ -52,7 +52,21 @@ int main() {
     CHECK(f.eval("CREATE A A") && top(base));
     CHECK(f.eval(": A 42 ; A") && top(42) && f.depth() == 0);
 
-    TinyForth<32> full;
+    // A data-bearing defining word can be paused between CREATE, comma,
+    // DOES> and the new word's execution without repeating side effects.
+    TinyForth<> stepped(nullptr, fetch, store, base, base + sizeof ram);
+    using Status = TinyForth<>::Status;
+    CHECK(stepped.start(": VALUE CREATE , DOES> @ ; 55 VALUE X X"));
+    CHECK(stepped.step(3) == Status::Running); // definition, 55, VALUE
+    CHECK(stepped.step() == Status::Running && stepped.wordCount() == 39);
+    CHECK(stepped.step() == Status::Running && ram[0] == 55 && stepped.depth() == 0);
+    CHECK(stepped.step() == Status::Running); // DOES>
+    CHECK(stepped.step() == Status::Running && stepped.depth() == 1); // X enters @
+    CHECK(stepped.step() == Status::Done);
+    Cell result;
+    CHECK(stepped.pop(result) && result == 55 && stepped.depth() == 0);
+
+    TinyForth<37> full;
     CHECK(!full.eval("CREATE NO"));
     TinyForth<> noWrite;
     CHECK(!noWrite.eval("7 ,") && noWrite.depth() == 1);
