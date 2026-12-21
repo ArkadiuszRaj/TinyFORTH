@@ -39,6 +39,27 @@ linii. Tekst wszystkich linii jest przechowywany do końca sesji.
 Na Linuksie @, !, C@ i C! pracują na wydzielonej pamięci 64 KiB;
 adresy są offsetami, a nie fizycznymi adresami procesu.
 
+## CREATE i DOES>
+
+Po załadowaniu `TinyForth-core.fth` można użyć stałych, zmiennych i własnych
+słów definiujących. Przykład wypisuje 42, 43 i 11.
+
+```forth
+42 CONSTANT ANSWER
+VARIABLE X
+ANSWER X ! X @ .
+: NEXT CREATE , DOES> @ 1+ ;
+42 NEXT A
+10 NEXT B
+A . B .
+```
+
+`CREATE` pobiera nazwę z wejścia programu i zapamiętuje wyrównany adres
+`HERE`. Przecinek zapisuje komórkę i przesuwa `HERE`. Słowa `A` i `B`
+otrzymują oddzielne komórki w RAM i współdzielą widok na tekst `@ 1+`.
+Interpreter nie zmienia źródła ani nie generuje kodu. Na Linuksie `HERE`
+zaczyna od zera. Ręcznie dobrane adresy współdzielą pamięć z alokatorem.
+
 ## STM32
 
 TinyForth.hpp zawiera interpreter niezależny od Linuksa. Można go
@@ -48,3 +69,11 @@ jak długo używane są zdefiniowane w nich słowa.
 
 Backend bezpośredniego dostępu do pamięci powinien być stosowany
 wyłącznie z zaufanym kodem i prawidłowymi adresami peryferiów.
+
+Tekst definicji, w tym fragmenty po `DOES>`, może pozostawać w FLASH
+jako `static constexpr char[]`. Słownik i dane są zapisywane w RAM.
+Przy `directRead` lub `directWrite` podaj w konstruktorze początek
+i wyłączną granicę wydzielonej pamięci RAM, aby włączyć alokację.
+[Przykład konfiguracji](TinyForth-reference.md#85-backend-pamięci-stm32).
+Po załadowaniu biblioteki 62 wpisy są zajęte. Domyślne `TinyForth<>`
+mieści 64 nazwy, więc do większego programu dobierz odpowiednie `N`.

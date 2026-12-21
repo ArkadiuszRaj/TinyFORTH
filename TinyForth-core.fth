@@ -1,5 +1,11 @@
 ( Extend the dictionary using native words only. )
 
+( CREATE reads the name from the source passed to eval. )
+: CELLS    4 * ;
+: CELL+    4 + ;
+: VARIABLE CREATE 1 CELLS ALLOT ;
+: CONSTANT CREATE , DOES> @ ;
+
 : 1+     1 + ;
 : 1-     1 - ;
 : NEGATE 0 SWAP - ;

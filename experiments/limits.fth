@@ -46,10 +46,8 @@
     ?BACK
 ;
 
-( Example arena starting at byte 1024. No bounds checks. )
-1024 64268 !
-: HERE 64268 @ ;
-: ALLOT HERE + 64268 ! ;
-: , HERE ! 4 ALLOT ;
-: CELL+ 4 + ;
-: CELLS 4 * ;
+( Reserve the first 1024 bytes for explicit slots. )
+1024 ALLOT
+
+( Explicit binding. slot is the address of a previously named cell. )
+: NEW-VAR HERE SWAP ! 0 , ;

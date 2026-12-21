@@ -2,14 +2,14 @@
 
 Bezpośredni interpreter tekstowy Forth w C++23, przeznaczony do pracy na Linuksie oraz do integracji z mikrokontrolerami, w szczególności STM32H5.
 
-Dokument opisuje zaimplementowaną wersję TinyForth: 27 prymitywów C++, 26 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
+Dokument opisuje zaimplementowaną wersję TinyForth: 32 prymitywy C++, 30 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
 
 ## Spis treści
 
 1. [Założenia i architektura](#1-założenia-i-architektura)
 2. [Składnia i model danych](#2-składnia-i-model-danych)
 3. [Słownik i definicje słów](#3-słownik-i-definicje-słów)
-4. [Referencja 27 prymitywów](#4-referencja-27-prymitywów)
+4. [Referencja 32 prymitywów](#4-referencja-32-prymitywów)
 5. [Sterowanie wykonaniem tekstu](#5-sterowanie-wykonaniem-tekstu)
 6. [Referencja biblioteki Forth](#6-referencja-biblioteki-forth)
 7. [Uruchamianie na Linuksie](#7-uruchamianie-na-linuksie)
@@ -38,8 +38,8 @@ Podstawowe elementy:
 
 ```text
 TinyForth/
-├── TinyForth.hpp          # Interpreter, słownik i 27 słów natywnych
-├── TinyForth-core.fth     # 26 słów zdefiniowanych w Forth
+├── TinyForth.hpp          # Interpreter, słownik i 32 słowa natywne
+├── TinyForth-core.fth     # 30 słów zdefiniowanych w Forth
 ├── TinyForth-main.cpp     # Obsługa plików, stdin i REPL na Linuksie
 ├── example.fth            # Przykładowy program
 ├── Makefile
@@ -61,7 +61,7 @@ Pomiń białe znaki i pobierz jeden token
     |
     +-- słowo w trie ----> natywne? --> wywołaj funkcję ze wskaźnikiem wejścia
     |                         |
-    |                         nie ---> interpretuj treść w nowej ramce
+    |                         nie ---> dla CREATE odłóż adres, potem interpretuj treść
     |
     +-- liczba ----------> umieść na stosie
     |
@@ -140,6 +140,7 @@ Przed wykonaniem `+` stos zawiera `5 3`; po wykonaniu `8`; po `.` jest pusty. W 
 struct Word {
     Native native = nullptr;
     View body{};
+    Cell data = UINT32_MAX;
 };
 
 struct Node {
@@ -220,16 +221,34 @@ struct Frame {
 
 Każda ramka ma bieżący fragment tekstu, wskaźnik do rodzica i maksymalnie osiem pozycji pętli. Stos danych jest wspólny dla wszystkich ramek. Nie ma osobnego, dostępnego z Forth stosu powrotów; wywołania obsługuje stos C++.
 
-## 4. Referencja 27 prymitywów
+## 4. Referencja 32 prymitywów
 
 Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
 
-### 4.1. Definiowanie i komentarze — 2 słowa
+### 4.1. Definiowanie, pamięć danych i komentarze — 7 słów
 
 | Słowo | Efekt na stosie | Działanie |
 |---|---|---|
 | `:` | `( -- )` | Czyta nazwę i treść do `;`, następnie definiuje słowo tekstowe. |
 | `(` | `( -- )` | Pomija znaki do pierwszego `)`. |
+| `CREATE` | `( -- )` | Pobiera nazwę z wejścia `eval`, wyrównuje `HERE` do 4 bajtów i tworzy słowo zwracające ten adres. |
+| `DOES>` | `( -- )` | Przypisuje ostatniej definicji dalszy tekst bieżącego słowa i kończy tę ramkę. |
+| `HERE` | `( -- addr )` | Bieżący adres w obszarze danych. |
+| `ALLOT` | `( n -- )` | Przesuwa `HERE` o n bajtów ze znakiem w granicach obszaru. |
+| `,` | `( x -- )` | Zapisuje komórkę pod wyrównanym `HERE` i po sukcesie dodaje 4 do `HERE`. |
+
+`CREATE` działa także przez zagnieżdżone słowa pomocnicze. Nie zajmuje miejsca
+na dane poza ewentualnym wyrównaniem. `DOES>` wymaga wywołania w definicji
+bez aktywnych znaczników pętli w tej ramce. Ostatni wpis w słowniku musi
+pochodzić z `CREATE`. Przy wykonaniu tego wpisu interpreter odkłada adres
+i interpretuje zachowany widok tekstu. Źródło definicji musi pozostać dostępne
+również po zmianie definicji słowa tworzącego. Adres `UINT32_MAX` oznacza
+brak pola danych, ponieważ nigdy nie jest wyrównany do 4 bajtów.
+
+Błędy nie cofają skutków wcześniejszych słów. Jeśli po `CREATE` zabraknie
+miejsca na `,`, wpis pozostanie w słowniku. Ujemne `ALLOT` może spowodować
+ponowne użycie adresów zapisanych w słowniku.
+
 
 `;` i `)` są znacznikami rozpoznawanymi przez te funkcje. Nie są osobnymi, wbudowanymi wpisami słownika.
 
@@ -445,7 +464,17 @@ Osiem znaczników to limit zagnieżdżonych aktywnych pętli w jednej ramce. Prz
 
 ## 6. Referencja biblioteki Forth
 
-Plik `TinyForth-core.fth` rozszerza słownik o 26 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 53 nazwy. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 62 nazwy. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+
+`CELLS` przelicza komórki na bajty, `CELL+` dodaje rozmiar jednej komórki.
+`VARIABLE` rezerwuje komórkę bez inicjalizacji, `CONSTANT` zapisuje wartość
+i odczytuje ją przy każdym wywołaniu utworzonego słowa.
+
+```forth
+: VARIABLE CREATE 1 CELLS ALLOT ;
+: CONSTANT CREATE , DOES> @ ;
+```
+
 
 ### 6.1. Operacje arytmetyczne i stosowe
 
@@ -533,7 +562,7 @@ Plik core nie jest ładowany automatycznie. Jeśli program używa `IF`, `MOD`, `
 ./tinyforth TinyForth-core.fth -i
 ```
 
-Bez argumentów program uruchamia REPL z 27 prymitywami. Końcowy argument `-i` uruchamia REPL po wykonaniu pozostałych plików. `--help` wywołane jako jedyny argument wyświetla pomoc.
+Bez argumentów program uruchamia REPL z 32 prymitywami. Końcowy argument `-i` uruchamia REPL po wykonaniu pozostałych plików. `--help` wywołane jako jedyny argument wyświetla pomoc.
 
 ```text
 forth> : SQUARE DUP * ;
@@ -569,11 +598,11 @@ class TinyForth;
 
 | Parametr | Domyślnie | Znaczenie |
 |---|---:|---|
-| `N` | 64 | Maksymalna liczba **różnych nazw**, w tym 27 słów natywnych. |
+| `N` | 64 | Maksymalna liczba **różnych nazw**, w tym 32 słowa natywne. |
 | `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
 | `MaxDepth` | 16 | Maksymalny poziom rekursji interpretacji, od 0 w buforze głównym. |
 
-Warunki statyczne: `N >= 27`, `MaxName >= 7`, `N * MaxName < 65535`. Program linuksowy instancjonuje `TinyForth<256>` z pozostałymi domyślnymi parametrami.
+Warunki statyczne: `N >= 32`, `MaxName >= 7`, `N * MaxName < 65535`. Program linuksowy instancjonuje `TinyForth<256>` z pozostałymi domyślnymi parametrami.
 
 ```cpp
 using Cell = uint32_t;
@@ -588,7 +617,8 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 
 | API | Wynik / znaczenie |
 |---|---|
-| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 27 prymitywów. |
+| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 32 prymitywy. |
+| `TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)` | Ustawia początek i wyłączną granicę obszaru danych. |
 | `eval(View source)` | Wykonuje dostarczony bufor tekstowy; zwraca `true` lub `false`. |
 | `add(View name, Native fn)` | Rejestruje funkcję natywną; `false` dla pustej funkcji, błędnej nazwy lub braku miejsca w słowniku. |
 | `defineText(View name, View body)` | Rejestruje tekst definicji bez kopiowania, nawet z pustą treścią. |
@@ -660,12 +690,16 @@ Dla zaufanej konsoli firmware można jawnie wybrać bezpośredni dostęp do adre
 
 ```cpp
 using Forth = TinyForth<64>;
-static Forth forth(
-    uart_putchar,
-    Forth::directRead,
-    Forth::directWrite
-);
+static Forth::Cell arena[256]{};
+static const auto beginAddr = reinterpret_cast<uintptr_t>(arena);
+static Forth forth(uart_putchar, Forth::directRead, Forth::directWrite,
+                   beginAddr, beginAddr + sizeof arena);
 ```
+
+Przykład zakłada 32-bitowe adresy STM32. Domyślny zakres dla offsetów
+to [0, 65536). Przy `directRead` lub `directWrite` konstruktor bez jawnego
+zakresu wyłącza `CREATE` i przydział danych. Granice alokatora nie dotyczą
+jawnych operacji `@`, `!`, `C@` i `C!`.
 
 Backend bezpośredni konwertuje 32-bitowy adres na `uintptr_t` i wykonuje dostęp przez wskaźnik `volatile`. Odrzuca adres 0, nieobsługiwane szerokości i niewyrównane komórki. **Nie sprawdza mapy pamięci, uprawnień, poprawności rejestrów ani bezpieczeństwa zapisu.** Nieprawidłowy adres lub szerokość dostępu do peryferium może wywołać fault mikrokontrolera. Odczyt i zapis rejestrów mogą także mieć skutki uboczne.
 
@@ -690,7 +724,7 @@ Typowy węzeł trie ma 8 bajtów. Przy parametrach domyślnych 64 × 12 + 1 daje
 ### 9.2. Świadome ograniczenia tej wersji
 
 - Brak bytecode'u i kompilatora; każde wykonanie słowa ponownie skanuje jego tekst i wyszukuje tokeny.
-- Brak `VARIABLE`, `CONSTANT`, `CREATE`, `DOES>`, `ALLOT`, `MARKER` oraz dostępnego w języku stosu powrotów (`>R`, `R>`).
+- Brak `MARKER` oraz dostępnego w języku stosu powrotów (`>R`, `R>`).
 - Brak podpisanych literałów, innych podstaw liczbowych i obsługi liczb zmiennoprzecinkowych.
 - Brak automatycznej gospodarki pamięcią tekstu, zwalniania nazw i historii redefinicji.
 - Brak pełnego sprawdzania składni i diagnostyki z numerem linii.

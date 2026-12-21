@@ -10,13 +10,18 @@ all: tinyforth
 tinyforth: TinyForth-main.cpp TinyForth.hpp
 	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) TinyForth-main.cpp -o $@ $(LDLIBS)
 
-test: tinyforth
+tests/create: tests/create.cpp TinyForth.hpp
+	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+test: tinyforth tests/create
+	@./tests/create
+	@set -e; result=$$(echo "42 CONSTANT A 17 CONSTANT B VARIABLE X A B + X ! X @ . CREATE T 11 , 22 , T CELL+ @ ." | ./tinyforth TinyForth-core.fth -); test "$$result" = "59 22 "
 	@set -e; result=$$(printf '5 QUAD . CR\n' | ./tinyforth TinyForth-core.fth -); test "$$result" = '625 '
 	@set -e; result=$$(printf ': SQUARE DUP * ;\n5\nSQUARE .\n' | ./tinyforth); printf '%s\n' "$$result" | grep -Fq 'forth> 25 ok'
 	@set -e; result=$$(printf '123 4 ! 4 @ .\n' | ./tinyforth -); test "$$result" = '123 '
 	@set -e; result=$$(echo ": TEST2 2 ; : TEST 1 ; : TEST 3 ; 42 WORDS ." | ./tinyforth -); \
-	  test "$$result" = "$$(printf "! ( * + - . / 0< 0= : ?BACK ?SKIP ?UNMARK @ AND C! C@ DROP DUP EMIT INVERT MARK OR OVER SWAP TEST TEST2 WORDS XOR\n42 ")"
+	  test "$$result" = "$$(printf "! ( * + , - . / 0< 0= : ?BACK ?SKIP ?UNMARK @ ALLOT AND C! C@ CREATE DOES> DROP DUP EMIT HERE INVERT MARK OR OVER SWAP TEST TEST2 WORDS XOR\n42 ")"
 	@echo "TinyForth tests passed."
 
 clean:
-	$(RM) tinyforth
+	$(RM) tinyforth tests/create

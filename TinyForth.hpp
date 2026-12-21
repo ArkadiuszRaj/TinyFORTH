@@ -17,10 +17,21 @@ public:
     using Write = bool (*)(Cell address, Cell value, size_t bytes);
 
     explicit TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)
-        : output(out), read(rd), write(wr) {
+        : TinyForth(out, rd, wr, 0, (rd == directRead || wr == directWrite) ? 0 : 65536) {}
+
+    // [dataBegin, dataEnd) is writable RAM in the backend address space.
+    TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)
+        : output(out), read(rd), write(wr),
+          base(dataBegin), here(dataBegin), limit(dataEnd) {
         // Words that read the input on their own.
         add(":", [](TinyForth& f, View& in) { return f.colon(in); });
         add("(", [](TinyForth&, View& in) { return skipParen(in); });
+
+        add("CREATE", [](TinyForth& f, View&) { return f.create(); });
+        add("DOES>", [](TinyForth& f, View& in) { return f.does(in); });
+        add("HERE", [](TinyForth& f, View&) { return f.push(f.here); });
+        add("ALLOT", [](TinyForth& f, View&) { return f.allot(); });
+        add(",", [](TinyForth& f, View&) { return f.comma(); });
 
         // Stack primitives.
         add("DUP", [](TinyForth& f, View&) {
@@ -126,9 +137,13 @@ public:
     size_t wordCount() const { return usedWords; }
 
 private:
-    static_assert(N >= 27 && MaxName >= 7 && N * MaxName < 65535);
+    static_assert(N >= 32 && MaxName >= 7 && N * MaxName < 65535);
     using Id = uint16_t;
-    struct Word { Native native = nullptr; View body{}; };
+    struct Word {
+        Native native = nullptr;
+        View body{};
+        Cell data = UINT32_MAX; // CREATE addresses are always aligned.
+    };
     struct Node { Id child = 0, sibling = 0, word = 0; char ch = 0; };
     struct Token { View text; Id word; bool numeric; Cell value; };
     struct Frame {
@@ -152,6 +167,8 @@ private:
     Read read;
     Write write;
     Frame* active = nullptr;
+    Cell base, here, limit; // Backend addresses, limit is exclusive.
+    Id latest = 0;
 
     static bool white(char c) { return static_cast<unsigned char>(c) <= ' '; }
     Id child(Id node, char ch) const {
@@ -187,6 +204,7 @@ private:
             id = ++usedWords;
         }
         words[id] = word;
+        latest = id;
         return true;
     }
 
@@ -230,7 +248,10 @@ private:
                 const Word w = words[t.word];
                 if (w.native) {
                     if (!w.native(*this, frame.input)) return false;
-                } else if (!interpret(w.body, level + 1)) return false;
+                } else {
+                    if (w.data != UINT32_MAX && !push(w.data)) return false;
+                    if (!w.body.empty() && !interpret(w.body, level + 1)) return false;
+                }
             }
             else if (t.numeric) {
                 if (!push(t.value)) return false;
@@ -300,6 +321,45 @@ private:
             }
             else if (!nesting && middle != "-" && t == middle) return true;
         }
+    }
+
+    bool create() {
+        // Even nested helpers parse the name from the original input.
+        auto* source = active;
+        while (source->parent) source = source->parent;
+        const Cell padding = (0u - here) & 3u;
+        if (base >= limit || here > limit || padding > limit - here) return false;
+        const auto name = nextToken(source->input);
+        if (!define(name, {nullptr, {}, here + padding})) return false;
+        here += padding;
+        return true;
+    }
+
+    bool does(View& input) {
+        if (!caller() || active->used || !latest || words[latest].data == UINT32_MAX)
+            return false;
+        // Share the remaining text (possibly in FLASH) with the new word.
+        words[latest].body = input;
+        input = {};
+        return true;
+    }
+
+    bool allot() {
+        if (!sp) return false;
+        const int64_t next = int64_t(here) + static_cast<int32_t>(stack[sp - 1]);
+        if (next < base || next > limit) return false;
+        here = static_cast<Cell>(next);
+        --sp;
+        return true;
+    }
+
+    bool comma() {
+        if (!sp || !write || (here & 3u) || here > limit || limit - here < 4)
+            return false;
+        if (!write(here, stack[sp - 1], 4)) return false;
+        here += 4;
+        --sp;
+        return true;
     }
 
     // Implementation of ":" -- the same status as any other native word.
