@@ -64,10 +64,10 @@ flowchart TD
     number -->|Nie| error
     number -->|Tak| push["Umieść liczbę na stosie"]
     word -->|Tak| native{"Słowo natywne?"}
-    native -->|Tak| call["Wywołaj funkcję<br/>ze wskaźnikiem wejścia"]
+    native -->|Tak| invokeNative["Wywołaj funkcję<br/>ze wskaźnikiem wejścia"]
     native -->|Nie| body["Dla CREATE odłóż adres na stos,<br/>następnie interpretuj treść słowa"]
     push --> readToken
-    call --> readToken
+    invokeNative --> readToken
     body --> readToken
 ```
 
