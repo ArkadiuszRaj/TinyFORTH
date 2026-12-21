@@ -1,0 +1,774 @@
+# TinyForth — dokumentacja techniczna i referencja słów
+
+Bezpośredni interpreter tekstowy Forth w C++23, przeznaczony do pracy na Linuksie oraz do integracji z mikrokontrolerami, w szczególności STM32H5.
+
+Dokument opisuje zaimplementowaną wersję TinyForth: 27 prymitywów C++, 26 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
+
+## Spis treści
+
+1. [Założenia i architektura](#1-założenia-i-architektura)
+2. [Składnia i model danych](#2-składnia-i-model-danych)
+3. [Słownik i definicje słów](#3-słownik-i-definicje-słów)
+4. [Referencja 27 prymitywów](#4-referencja-27-prymitywów)
+5. [Sterowanie wykonaniem tekstu](#5-sterowanie-wykonaniem-tekstu)
+6. [Referencja biblioteki Forth](#6-referencja-biblioteki-forth)
+7. [Uruchamianie na Linuksie](#7-uruchamianie-na-linuksie)
+8. [API C++ i integracja z STM32](#8-api-c-i-integracja-z-stm32)
+9. [Pamięć i ograniczenia](#9-pamięć-i-ograniczenia)
+10. [Przykłady i testowanie](#10-przykłady-i-testowanie)
+
+## 1. Założenia i architektura
+
+TinyForth wykonuje **bezpośrednio tekst źródłowy**. Nie generuje bytecode'u, AST, instrukcji maszynowych ani osobnego obrazu programu. Nie ma trybu kompilacji, a więc nie używa mechanizmów takich jak `STATE`, `IMMEDIATE`, `[` i `]`.
+
+Podstawowe elementy:
+
+| Element | Implementacja |
+|---|---|
+| Tokenizer | Jedno przejście po znakach tokenu, bez kopiowania tekstu |
+| Słownik | Trie indeksowane 16-bitowymi indeksami |
+| Słowo natywne | Wskaźnik do funkcji C++ |
+| Słowo tekstowe | Widok `std::string_view` na treść definicji |
+| Stos danych | 64 komórki po 32 bity |
+| Wywołania | Rekursja C++ z ograniczeniem głębokości |
+| Pętle | Zmiana pozycji w buforze tekstu, znaczniki w ramce wywołania |
+| Pamięć i wyjście | Funkcje dostarczane przez platformę |
+
+### 1.1. Organizacja projektu
+
+```text
+TinyForth/
+├── TinyForth.hpp          # Interpreter, słownik i 27 słów natywnych
+├── TinyForth-core.fth     # 26 słów zdefiniowanych w Forth
+├── TinyForth-main.cpp     # Obsługa plików, stdin i REPL na Linuksie
+├── example.fth            # Przykładowy program
+├── Makefile
+├── README.md
+└── TinyForth-reference.md # Niniejsza dokumentacja
+```
+
+### 1.2. Główna pętla wykonania
+
+Schemat algorytmu zgodny z implementacją:
+
+```text
+Utwórz ramkę z buforem wejściowym i ramką wywołującą
+    |
+    v
+Pomiń białe znaki i pobierz jeden token
+    |
+    +-- koniec wejścia --> zakończ (błąd, jeśli pozostały znaczniki pętli)
+    |
+    +-- słowo w trie ----> natywne? --> wywołaj funkcję ze wskaźnikiem wejścia
+    |                         |
+    |                         nie ---> interpretuj treść w nowej ramce
+    |
+    +-- liczba ----------> umieść na stosie
+    |
+    +-- inny token ------> błąd
+    |
+    v
+Pobierz kolejny token
+```
+
+Główna pętla nie sprawdza nazw konkretnych słów: ani `:`, ani `IF`, ani `BEGIN`. Ich semantyka znajduje się w słowniku i funkcjach przypisanych do wpisów.
+
+## 2. Składnia i model danych
+
+### 2.1. Tokeny
+
+Separatorem jest każdy bajt o wartości od 0 do 32 włącznie (m.in. spacja, TAB, CR, LF). Sekwencja bajtów aż do następnego separatora jest pojedynczym tokenem. Koniec bufora również zamyka token.
+
+Nazwy słów rozróżniają wielkość liter. Pisz `DUP`, a nie `dup`, chyba że sam zdefiniujesz słowo o tej nazwie.
+
+```forth
+5 3 + .
+5 DUP * .
+: SQUARE DUP * ;
+```
+
+Znaki specjalne nie są automatycznie oddzielane. Zapis `5 3+` nie jest równoważny `5 3 +`. Znak `(` rozpoczynający komentarz oraz `:` i `;` muszą być osobnymi tokenami.
+
+Komentarz zaczyna się tokenem `(` i kończy pierwszym następującym znakiem `)` (zamknięcie może przylegać do tekstu). Komentarze nie są zagnieżdżane. Brak zamykającego nawiasu oznacza błąd. Komentarze z backslashem nie są obsługiwane.
+
+### 2.2. Wyszukiwanie i liczby
+
+Przy odczycie kolejnych znaków tokenizer:
+- przesuwa wskaźnik po trie, dopóki istnieje pasująca ścieżka;
+- równolegle sprawdza, czy wszystkie znaki są cyframi ASCII, i oblicza wartość dziesiętną;
+- na końcu tokenu preferuje znalezione słowo słownikowe przed rozpoznaną liczbą.
+
+Niepoprawna nazwa nie staje się liczbą tylko dlatego, że rozpoczyna się cyfrą. Przykładowo `1-` to słowo słownikowe, a `123` to literał, o ile nie został przesłonięty słowem o tej nazwie.
+
+Akceptowany zakres literałów: **0–4294967295** (`UINT32_MAX`). Przepełnienie podczas odczytu liczby powoduje błąd. Nie obsługujemy bezpośrednio znaków liczby (`-123`, `+123`), zapisu szesnastkowego ani zmiennoprzecinkowego.
+
+### 2.3. Reprezentacja wartości
+
+```cpp
+using Cell = uint32_t;
+```
+
+Komórka stosu ma zawsze 32 bity. Dodawanie, odejmowanie i mnożenie działają modulo 2³². Liczby ujemne reprezentowane są w kodzie uzupełnień do dwóch.
+
+| Zapis po dołączeniu biblioteki core | Bity w komórce | Interpretacja ze znakiem |
+|---|---|---|
+| `0` | `0x00000000` | 0 |
+| `0 1-` | `0xFFFFFFFF` | −1 |
+| `123 NEGATE` | `0xFFFFFF85` | −123 |
+| `2147483648` | `0x80000000` | −2147483648 |
+
+Dzielenie `/` i wyjście `.` interpretują komórkę jako liczbę ze znakiem. Wynik dzielenia jest obcinany w kierunku zera; dzielenie przez zero oraz przypadek INT32_MIN / −1 są błędami.
+
+Flaga fałszu ma wartość 0. Porównania produkują flagę prawdy `0xFFFFFFFF` (−1); konstrukcje sterujące traktują każdą niezerową komórkę jako prawdę.
+
+### 2.4. Notacja efektu na stosie
+
+W tabelach stosujemy zapis `( wejście -- wyjście )`. Szczyt stosu znajduje się po prawej stronie.
+
+```forth
+( a b -- c )
+5 3 + .
+```
+
+Przed wykonaniem `+` stos zawiera `5 3`; po wykonaniu `8`; po `.` jest pusty. W tabelach `addr` oznacza adres bajtowy, a `flag` wartość logiczną.
+
+## 3. Słownik i definicje słów
+
+### 3.1. Wpisy słownika i trie
+
+```cpp
+struct Word {
+    Native native = nullptr;
+    View body{};
+};
+
+struct Node {
+    uint16_t child = 0;
+    uint16_t sibling = 0;
+    uint16_t word = 0;
+    char ch = 0;
+};
+```
+
+Węzły trie przechowują pojedyncze znaki nazwy. `child` wskazuje pierwszego potomka, `sibling` kolejnego potomka na tym samym poziomie, a `word` indeks wpisu w tabeli słów. Zero oznacza brak elementu (w przypadku indeksu węzła: indeks 0 jest korzeniem). Potomków wyszukuje się liniowo w liście rodzeństwa, nie w pełnej tablicy alfabetu.
+
+Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego. Treść słowa tekstowego nie jest jednak kopiowana.
+
+```text
+           root
+           /  \
+          D    S
+         /      \
+        U        Q
+        |        |
+        P*       U
+                 |
+                 A
+                 |
+                 R
+                 |
+                 E*
+```
+
+Gwiazdka oznacza węzeł zawierający indeks pełnego słowa (`DUP`, `SQUARE`). Prefiks może być zarówno pełnym słowem, jak i początkiem dłuższej nazwy.
+
+### 3.2. Definicje tekstowe
+
+```forth
+: SQUARE DUP * ;
+: QUAD SQUARE SQUARE ;
+5 QUAD .
+```
+
+Wynik: `625`.
+
+Słowo `:` jest funkcją natywną:
+1. Pobiera z aktualnego wejścia nazwę.
+2. Zapamiętuje początek treści za nazwą.
+3. Skanuje wejście do osobnego tokenu `;` (ignoruje średniki w komentarzach).
+4. Dodaje do trie nazwę i widok na zakres treści, bez tokenu `;`.
+5. Pozostawia wskaźnik wejścia za średnikiem.
+
+Treść nie jest wykonywana ani semantycznie sprawdzana w momencie definiowania. Można więc odwołać się do słowa, które zostanie zdefiniowane dopiero przed pierwszym wykonaniem. Wewnątrz definicji nie mogą występować zagnieżdżone definicje `:` poza komentarzami. Brak końca definicji oznacza błąd.
+
+Ponowna definicja tej samej nazwy zastępuje wpis (nie zużywa nowej pozycji słownika). Ponieważ treści są rozpoznawane na bieżąco, wcześniejsze definicje wywołują aktualną wersję używanej nazwy:
+
+```forth
+: A 2 * ;
+: B A A ;
+5 B .              ( 20 )
+: A 1 + ;
+5 B .              ( 7 )
+```
+
+Zastępować można także słowa natywne. Nie ma oddzielnych przestrzeni nazw ani mechanizmu przywracania poprzedniej definicji.
+
+**Czas życia treści:** źródło zawierające definicję musi zachować niezmienioną zawartość i adres pamięci przez cały czas jej dostępności w słowniku. Nie wolno wskazywać na bufor lokalny zwolniony po wyjściu z funkcji ani na ponownie używany bufor odbiorczy UART bez wcześniejszego zapisania treści w trwałym obszarze.
+
+### 3.3. Wykonanie i ramki
+
+Słowo natywne otrzymuje referencję do bieżącego wejścia i może samodzielnie przesunąć jego pozycję. Słowo tekstowe jest interpretowane w nowej ramce.
+
+```cpp
+struct Frame {
+    View input;
+    Frame* parent;
+    std::array<View, 8> marks{};
+    size_t used = 0;
+};
+```
+
+Każda ramka ma bieżący fragment tekstu, wskaźnik do rodzica i maksymalnie osiem pozycji pętli. Stos danych jest wspólny dla wszystkich ramek. Nie ma osobnego, dostępnego z Forth stosu powrotów; wywołania obsługuje stos C++.
+
+## 4. Referencja 27 prymitywów
+
+Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
+
+### 4.1. Definiowanie i komentarze — 2 słowa
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `:` | `( -- )` | Czyta nazwę i treść do `;`, następnie definiuje słowo tekstowe. |
+| `(` | `( -- )` | Pomija znaki do pierwszego `)`. |
+
+`;` i `)` są znacznikami rozpoznawanymi przez te funkcje. Nie są osobnymi, wbudowanymi wpisami słownika.
+
+### 4.2. Operacje stosowe — 4 słowa
+
+| Słowo | Efekt na stosie | Działanie | Przykład |
+|---|---|---|---|
+| `DUP` | `( a -- a a )` | Powiela szczyt stosu. | `5 DUP + .` → 10 |
+| `DROP` | `( a -- )` | Usuwa szczyt. | `1 2 DROP .` → 1 |
+| `SWAP` | `( a b -- b a )` | Zamienia dwie górne wartości. | `1 2 SWAP . .` → 1 2 |
+| `OVER` | `( a b -- a b a )` | Kopiuje drugą od góry wartość. | `1 2 OVER . . .` → 1 2 1 |
+
+Niedomiar argumentów lub przepełnienie stosu (64 komórki) powoduje błąd.
+
+### 4.3. Arytmetyka — 4 słowa
+
+| Słowo | Efekt na stosie | Działanie | Przykład |
+|---|---|---|---|
+| `+` | `( a b -- a+b )` | Dodawanie modulo 2³². | `7 3 + .` → 10 |
+| `-` | `( a b -- a-b )` | Odejmowanie modulo 2³². | `7 3 - .` → 4 |
+| `*` | `( a b -- a*b )` | Mnożenie modulo 2³². | `7 3 * .` → 21 |
+| `/` | `( a b -- q )` | Dzielenie ze znakiem, wynik obcinany w kierunku zera. | `7 3 / .` → 2 |
+
+Przykład bez literału ujemnego: `0 7 - 3 / .` → −2.
+
+`/` sprawdza dzielnik zero i przepełnienie INT32_MIN / −1. W razie tych błędów nie usuwa argumentów ze stosu. Pozostałe trzy operacje arytmetyczne nie zgłaszają błędu przepełnienia — wynik zawija się w obrębie 32 bitów.
+
+### 4.4. Logika bitowa — 4 słowa
+
+| Słowo | Efekt na stosie | Działanie | Przykład |
+|---|---|---|---|
+| `AND` | `( a b -- c )` | Bitowe AND. | `6 3 AND .` → 2 |
+| `OR` | `( a b -- c )` | Bitowe OR. | `6 3 OR .` → 7 |
+| `XOR` | `( a b -- c )` | Bitowe XOR. | `6 3 XOR .` → 5 |
+| `INVERT` | `( a -- ~a )` | Negacja wszystkich 32 bitów. | `0 INVERT .` → −1 |
+
+### 4.5. Porównania — 2 słowa
+
+| Słowo | Efekt na stosie | Działanie | Przykład |
+|---|---|---|---|
+| `0=` | `( a -- flag )` | Prawda, jeżeli a = 0. | `0 0= .` → −1 |
+| `0<` | `( a -- flag )` | Prawda, jeśli ustawiony jest bit znaku (bit 31). | `0 1 - 0< .` → −1 |
+
+Porównania `=` oraz dodatkowe słowa arytmetyczne są definiowane w pliku core, a nie w C++.
+
+### 4.6. Dostęp do pamięci — 4 słowa
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `@` | `( addr -- value )` | Odczytuje komórkę 32-bitową. |
+| `!` | `( value addr -- )` | Zapisuje komórkę 32-bitową. |
+| `C@` | `( addr -- value )` | Odczytuje 8 bitów i rozszerza zerami do 32 bitów. |
+| `C!` | `( value addr -- )` | Zapisuje osiem najmłodszych bitów wartości. |
+
+Adresy komórek 32-bitowych muszą być podzielne przez cztery. Operacje bajtowe nie wymagają wyrównania. Wszystkie korzystają z funkcji `Read` i `Write`, które mogą odrzucić niedozwolony adres. Bez odpowiedniej funkcji operacja zgłasza błąd. Zwrócenie `false` przez backend nie usuwa argumentów ze stosu, ale interpreter nie potrafi cofnąć ewentualnych skutków ubocznych zewnętrznej funkcji.
+
+Przykład z linuxowym backendem pamięci:
+
+```forth
+305419896 4 !  ( 0x12345678 pod offsetem 4 )
+4 @ .          ( 305419896 )
+4 C@ .         ( 120, czyli 0x78 )
+255 5 C!       ( 0xFF pod offsetem 5 )
+4 @ .          ( 305463160, czyli 0x1234FF78 )
+```
+
+Na Linuksie adres jest offsetem w wydzielonej tablicy pamięci 64 KiB, nie adresem procesu. Backend realizuje porządek little-endian. Na mikrokontrolerze adres może mieć znaczenie fizyczne, w zależności od implementacji funkcji dostępu.
+
+### 4.7. Sterowanie pozycją wejścia — 4 słowa
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `MARK` | `( -- )` | Umieszcza aktualną pozycję wejścia **ramki rodzica** na jej stosie znaczników. |
+| `?BACK` | `( flag -- )` | Prawda: wraca do ostatniego znacznika rodzica i zachowuje go. Fałsz: usuwa znacznik, bez skoku. |
+| `?UNMARK` | `( flag -- )` | Prawda: usuwa ostatni znacznik rodzica. Fałsz: pozostawia go. Nie przesuwa wejścia. |
+| `?SKIP` | `( flag -- )` | Czyta specyfikację znaczników z bieżącego wejścia; dla prawdy pomija blok w wejściu rodzica. |
+
+Są to **własne prymitywy TinyForth**. Nie należy utożsamiać ich z kompilacyjnymi słowami innych implementacji Forth.
+
+Każdy z czterech prymitywów wymaga ramki rodzica. W szczególności bezpośrednie wywołanie `MARK` lub `?SKIP` z najwyższego poziomu REPL oznacza błąd. Należy umieszczać je w słowie tekstowym, którego wywołujący ma być celem operacji. `?BACK` i `?UNMARK` wymagają także istniejącego znacznika (niezależnie od wartości flagi). Szczegóły znajdują się w rozdziale 5.
+
+### 4.8. Wyjście — 3 słowa
+
+| Słowo | Efekt na stosie | Działanie | Przykład |
+|---|---|---|---|
+| `WORDS` | `( -- )` | Wypisuje każdą aktualną nazwę raz, w kolejności leksykograficznej według bajtów. Oddziela nazwy spacjami i kończy listę znakiem LF. | `WORDS` |
+| `EMIT` | `( char -- )` | Wyprowadza znak przez funkcję `Emit`. | `65 EMIT` → A |
+| `.` | `( a -- )` | Wyprowadza komórkę jako liczbę dziesiętną ze znakiem, zakończoną spacją, bez LF. | `42 .` → 42 |
+
+`EMIT` rzutuje komórkę na `char`; najprostszy przenośny przypadek to kody ASCII. Bez funkcji `Emit` wszystkie trzy słowa zgłaszają błąd.
+
+## 5. Sterowanie wykonaniem tekstu
+
+### 5.1. Dlaczego działamy na ramce rodzica?
+
+Przy wykonaniu:
+
+```forth
+: IF 0= ?SKIP IF ELSE THEN | ;
+: ABS DUP 0< IF NEGATE THEN ;
+```
+
+wywołanie `ABS` tworzy ramkę z tekstem `DUP 0< IF NEGATE THEN`. Następnie `IF` tworzy własną ramkę z tekstem `0= ?SKIP IF ELSE THEN |`. Funkcja `?SKIP` ma pobrać parametry z tej drugiej ramki, ale zmienić tekst, który będzie dalej wykonywany przez `ABS`.
+
+```text
+Ramka ABS (rodzic)
+    input --> NEGATE THEN
+         ^
+         | zmiana pozycji wejścia
+         |
+Ramka IF (bieżąca)
+    input --> IF ELSE THEN |
+              ^ parametry odczytuje ?SKIP
+```
+
+Bieżąca ramka służy do odczytu argumentów tekstowych. Rodzic jest celem operacji na pozycji wykonania. Ten mechanizm nie wymaga specjalnej obsługi nazw konstrukcji wysokopoziomowych w głównej pętli interpretera.
+
+### 5.2. Składnia ?SKIP
+
+```text
+flag ?SKIP opener middle closer1 [closer2 ... closer4] |
+```
+
+- `flag` — warunek pobierany ze stosu danych. Każda wartość niezerowa oznacza pomijanie.
+- `opener` — pojedynczy token otwierający zagnieżdżony blok.
+- `middle` — token pośredni, na którym wolno zakończyć pomijanie na poziomie zewnętrznym. Zapis `-` oznacza brak takiego znacznika.
+- `closer1 ... closer4` — od jednego do czterech alternatywnych tokenów zamykających.
+- `|` — koniec parametrów tekstowych; nie jest słowem natywnym ani operatorem bitowym.
+
+Przy wywołaniu `?SKIP` specyfikacja zawsze zostaje odczytana z bieżącego wejścia, nawet gdy flaga jest fałszywa. Nie jest wykonywana jako kod Forth.
+
+Dla prawdziwej flagi prymityw pobiera tokeny z wejścia ramki rodzica bez ich wykonywania. Zlicza wystąpienia otwieraczy i zamykaczy, ignorując znaczniki w komentarzach nawiasowych. Zewnętrzny znacznik pośredni lub zamykający kończy pomijanie. Wskaźnik rodzica pozostaje **za odczytanym znacznikiem**, więc znacznik ten nie zostanie wykonany. Brak znacznika kończącego lub niepoprawne parametry powodują błąd.
+
+### 5.3. Warunki IF / ELSE / THEN
+
+Rzeczywiste definicje z biblioteki core:
+
+```forth
+: IF     0= ?SKIP IF ELSE THEN | ;
+: ELSE   1 ?SKIP IF - THEN | ;
+: THEN   ;
+```
+
+`IF` odwraca flagę, ponieważ `?SKIP` wykonuje pomijanie dla prawdy. Drugi token `IF` w definicji jest **parametrem** `?SKIP`, nie wywołaniem rekurencyjnym.
+
+Jeśli warunek jest prawdziwy, tekst następnej gałęzi wykonuje się normalnie. Jeżeli jest fałszywy, `IF` pomija tę gałąź do zewnętrznego `ELSE` albo `THEN`. W przypadku wykonania `ELSE` jego definicja bezwarunkowo pomija drugą gałąź do odpowiadającego `THEN`. Samo `THEN` jest puste.
+
+```forth
+0 IF 100 . ELSE 200 . THEN  ( 200 )
+1 IF 300 . ELSE 400 . THEN  ( 300 )
+```
+
+Zagnieżdżenia działają dzięki licznikowi poziomu:
+
+```forth
+0 IF
+    1 IF 10 . ELSE 20 . THEN
+ELSE
+    30 .
+THEN
+( Wynik: 30 )
+```
+
+### 5.4. Pętle BEGIN / UNTIL / AGAIN
+
+```forth
+: BEGIN  MARK ;
+: UNTIL  0= ?BACK ;
+: AGAIN  1 ?BACK ;
+```
+
+- `BEGIN` zapisuje pozycję rodzica bezpośrednio po tokenie `BEGIN`.
+- `UNTIL` pobiera flagę wyjścia. Prawdziwa flaga kończy pętlę (usuwa znacznik); fałszywa przewija tekst do zapamiętanej pozycji.
+- `AGAIN` bezwarunkowo przewija tekst do znacznika. Bez dodatkowego mechanizmu zakończenia tworzy nieskończoną pętlę.
+
+Przykład:
+
+```forth
+3 BEGIN
+    DUP .
+    1-
+    DUP 0=
+UNTIL DROP
+( Wynik: 3 2 1 )
+```
+
+Oddzielne znaczniki w jednej ramce pozwalają zagnieżdżać pętle. Znaczniki nie pojawiają się na stosie danych.
+
+### 5.5. Pętla BEGIN / WHILE / REPEAT
+
+```forth
+: WHILE  0= DUP ?UNMARK ?SKIP BEGIN - REPEAT UNTIL AGAIN | ;
+: REPEAT 1 ?BACK ;
+```
+
+Dla prawdziwego warunku `WHILE` niczego nie pomija i zachowuje znacznik. Dla fałszu odwraca flagę na prawdę, duplikuje ją, usuwa znacznik przez `?UNMARK`, a następnie pomija blok za pomocą `?SKIP`. Alternatywne zamykacze `REPEAT`, `UNTIL` i `AGAIN` pozwalają skanerowi uwzględnić zagnieżdżone pętle typu BEGIN. W poprawnej konstrukcji z `WHILE` zewnętrznym zamykaczem jest `REPEAT`.
+
+```forth
+0 BEGIN DUP 3 XOR WHILE
+    DUP .
+    1+
+REPEAT DROP
+( Wynik: 0 1 2 )
+```
+
+`REPEAT` przewija tekst do ostatniego znacznika `BEGIN`.
+
+### 5.6. Ograniczenia sterowania
+
+Mechanizm nie jest pełnym analizatorem składni. Nie sprawdza w czasie definiowania poprawnego sparowania wszystkich struktur. Przykładowo brak `THEN` może zostać niezauważony, jeśli gałąź jest wykonywana i nie trzeba uruchomić skanera pomijania. `THEN` sam niczego nie waliduje, a niefortunnie użyty `WHILE` może zakończyć skan przy innym dopuszczonym zamykaczu pętli.
+
+Osiem znaczników to limit zagnieżdżonych aktywnych pętli w jednej ramce. Przy zakończeniu ramki nieusunięte znaczniki powodują błąd. Nie ma wbudowanego limitu czasu wykonania lub liczby tokenów, a więc nieskończona pętla blokuje wykonanie. Nie zaimplementowano jeszcze liczonych pętli `DO/LOOP` ani `LEAVE`, `EXIT` czy `I`.
+
+## 6. Referencja biblioteki Forth
+
+Plik `TinyForth-core.fth` rozszerza słownik o 26 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 53 nazwy. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+
+### 6.1. Operacje arytmetyczne i stosowe
+
+| Słowo | Efekt na stosie | Definicja / działanie |
+|---|---|---|
+| `1+` | `( a -- a+1 )` | `1 +` |
+| `1-` | `( a -- a-1 )` | `1 -` |
+| `NEGATE` | `( a -- -a )` | `0 SWAP -` |
+| `2DUP` | `( a b -- a b a b )` | `OVER OVER` |
+| `2DROP` | `( a b -- )` | `DROP DROP` |
+| `NIP` | `( a b -- b )` | `SWAP DROP` |
+| `TUCK` | `( a b -- b a b )` | `SWAP OVER` |
+| `2*` | `( a -- 2a )` | `DUP +` |
+| `=` | `( a b -- flag )` | `XOR 0=`, porównanie równości bitów |
+| `MOD` | `( a b -- r )` | `2DUP / * -`, reszta zgodna z dzieleniem obcinanym do zera |
+| `SQUARE` | `( a -- a² )` | `DUP *` |
+| `QUAD` | `( a -- a⁴ )` | `SQUARE SQUARE` |
+| `ABS` | `( a -- abs )` | `DUP 0< IF NEGATE THEN` |
+
+Przykłady: `17 5 MOD .` → 2, `7 NEGATE ABS .` → 7. Na granicy signed 32 bitów wynik `NEGATE` i `ABS` dla INT32_MIN pozostaje równy temu samemu bitowemu wzorcowi; dodatnia wartość 2147483648 nie mieści się w signed 32 bit.
+
+### 6.2. Struktury sterujące
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `IF` | `( flag -- )` | Wykonuje lub pomija gałąź zależnie od flagi. |
+| `ELSE` | `( -- )` | Pomija alternatywną gałąź, gdy doszło do jego wykonania. |
+| `THEN` | `( -- )` | Znacznik końca warunku, pusta definicja. |
+| `BEGIN` | `( -- )` | Rejestruje początek pętli. |
+| `UNTIL` | `( flag -- )` | Kończy pętlę dla prawdy, w przeciwnym razie ją powtarza. |
+| `AGAIN` | `( -- )` | Powtarza pętlę bezwarunkowo. |
+| `WHILE` | `( flag -- )` | Kontynuuje blok dla prawdy, a dla fałszu kończy pętlę. |
+| `REPEAT` | `( -- )` | Wraca do `BEGIN`. |
+
+### 6.3. Wyjście i demonstracja
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `SPACE` | `( -- )` | `32 EMIT`, wyprowadza spację ASCII. |
+| `CR` | `( -- )` | `10 EMIT`, wyprowadza LF (nie parę CR/LF). |
+| `COUNTDOWN` | `( n -- )` | Dla n > 0 wypisuje liczby od n do 1. Nie używać dla n = 0 lub liczby ujemnej: warunek sprawdzany jest po dekrementacji, więc pętla może wykonać miliardy iteracji. |
+| `COUNTUP` | `( -- )` | Wypisuje 0, 1, 2. |
+| `DEMO` | `( -- )` | Przykłady potęgowania, znaku, dzielenia, reszty, wartości bezwzględnej i pętli. |
+
+`DEMO` wypisuje:
+
+```text
+625 -1 -123 3 2 7 3 2 1 0 1 2
+```
+
+## 7. Uruchamianie na Linuksie
+
+### 7.1. Budowanie
+
+Wymagany jest kompilator obsługujący C++23 i GNU Make. Projekt przetestowano z GCC 14.2.
+
+```bash
+make
+make test
+```
+
+Albo bez Makefile:
+
+```bash
+g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+    -fno-exceptions -fno-rtti TinyForth-main.cpp -o tinyforth
+```
+
+### 7.2. Tryb wsadowy
+
+```bash
+./tinyforth program.fth
+./tinyforth TinyForth-core.fth example.fth
+printf '5 QUAD . CR\n' | ./tinyforth TinyForth-core.fth -
+```
+
+Można podać dowolną liczbę plików. Są odczytywane i wykonywane w podanej kolejności, w tej samej instancji interpretera. Argument `-` odczytuje całe stdin do EOF. Błąd odczytu lub wykonania zatrzymuje tryb wsadowy z kodem wyjścia 1.
+
+Plik core nie jest ładowany automatycznie. Jeśli program używa `IF`, `MOD`, `1-` itd., należy wczytać bibliotekę przed nim lub samodzielnie zdefiniować potrzebne słowa.
+
+### 7.3. REPL
+
+```bash
+./tinyforth
+./tinyforth TinyForth-core.fth -i
+```
+
+Bez argumentów program uruchamia REPL z 27 prymitywami. Końcowy argument `-i` uruchamia REPL po wykonaniu pozostałych plików. `--help` wywołane jako jedyny argument wyświetla pomoc.
+
+```text
+forth> : SQUARE DUP * ;
+ok
+forth> 5
+ok
+forth> SQUARE .
+25 ok
+forth> 10 20
+ok
+forth> + .
+30 ok
+```
+
+Słownik, stos danych i wydzielona pamięć zachowują stan pomiędzy liniami. Definicje oraz komentarze muszą być zamknięte w tej samej linii, a konstrukcje sterujące powinny mieć kompletne bloki w buforze danego wywołania `eval`. REPL nie akumuluje niedokończonych wielowierszowych definicji.
+
+Błędna linia powoduje komunikat `Forth error`, lecz sesja trwa dalej. Wcześniejsze udane operacje z tej samej linii **nie są cofane**. Zakończenie: Ctrl+D (EOF).
+
+### 7.4. Pamięć tekstu w CLI
+
+Pliki i kolejne linie REPL przechowywane są w `std::deque<std::string>`. Dopisywanie elementów do kolekcji nie zmienia adresów wcześniej przechowywanych obiektów string. Każdy tekst zostaje zachowany do końca procesu. Gwarantuje to ważność widoków na definicje, również dla krótkich napisów.
+
+Konsekwencją jest rosnące zużycie RAM podczas długich sesji. Nawet błędne linie lub linie bez definicji nie są obecnie zwalniane.
+
+## 8. API C++ i integracja z STM32
+
+### 8.1. Parametry i typy
+
+```cpp
+template<size_t N = 64, size_t MaxName = 12, size_t MaxDepth = 16>
+class TinyForth;
+```
+
+| Parametr | Domyślnie | Znaczenie |
+|---|---:|---|
+| `N` | 64 | Maksymalna liczba **różnych nazw**, w tym 27 słów natywnych. |
+| `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
+| `MaxDepth` | 16 | Maksymalny poziom rekursji interpretacji, od 0 w buforze głównym. |
+
+Warunki statyczne: `N >= 27`, `MaxName >= 7`, `N * MaxName < 65535`. Program linuksowy instancjonuje `TinyForth<256>` z pozostałymi domyślnymi parametrami.
+
+```cpp
+using Cell = uint32_t;
+using View = std::string_view;
+using Native = bool (*)(TinyForth&, View& input);
+using Emit = void (*)(char);
+using Read = bool (*)(Cell address, Cell& value, size_t bytes);
+using Write = bool (*)(Cell address, Cell value, size_t bytes);
+```
+
+### 8.2. Metody publiczne
+
+| API | Wynik / znaczenie |
+|---|---|
+| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 27 prymitywów. |
+| `eval(View source)` | Wykonuje dostarczony bufor tekstowy; zwraca `true` lub `false`. |
+| `add(View name, Native fn)` | Rejestruje funkcję natywną; `false` dla pustej funkcji, błędnej nazwy lub braku miejsca w słowniku. |
+| `defineText(View name, View body)` | Rejestruje tekst definicji bez kopiowania, nawet z pustą treścią. |
+| `nextToken(View& input) const` | Pobiera kolejny token i przesuwa wejście; pusty widok na końcu. |
+| `push(Cell v)` | Dodaje komórkę na stos; `false` w razie przepełnienia. |
+| `pop(Cell& v)` | Zdejmuje komórkę; `false` dla pustego stosu. |
+| `depth() const` | Liczba komórek na stosie. |
+| `wordCount() const` | Liczba zajętych wpisów słownika. |
+| `directRead(Cell, Cell&, size_t)` | Statyczny backend odczytu adresu wprost. |
+| `directWrite(Cell, Cell, size_t)` | Statyczny backend zapisu adresu wprost. |
+
+Funkcja natywna zwraca `false`, gdy nie może zakończyć operacji. Wszystkie niepowodzenia są propagowane do `eval`. Nie ma wyjątków C++ generowanych przez sam interpreter, struktury szczegółowego błędu ani informacji o linii źródła.
+
+### 8.3. Rozszerzenie w C++
+
+Przykład słowa natywnego, które samodzielnie czyta wejście — pomija dokładnie jeden następny token:
+
+```cpp
+using Forth = TinyForth<64>;
+
+Forth forth;
+
+forth.add("IGNORE", [](Forth& f, Forth::View& input) {
+    return !f.nextToken(input).empty();
+});
+
+forth.eval("10 IGNORE unknown 20 +");
+Forth::Cell result;
+bool success = forth.pop(result);
+// success == true, result == 30
+```
+
+Fragment pokazuje kod inicjalizacji, który należy umieścić wewnątrz funkcji. `IGNORE` nie wymaga modyfikacji głównej pętli interpretera.
+
+Prosty prymityw niezależny od wejścia:
+
+```cpp
+forth.add("SQR", [](Forth& f, Forth::View&) {
+    Forth::Cell x;
+    return f.pop(x) && f.push(x * x);
+});
+```
+
+### 8.4. Integracja z aplikacją bare-metal
+
+```cpp
+#include "TinyForth.hpp"
+
+extern void uart_putchar(char);
+
+using Forth = TinyForth<64>;
+static Forth forth(uart_putchar);
+
+void run() {
+    // Statyczny czas życia: słownik może później wykonywać SQUARE.
+    static constexpr char program[] = ": SQUARE DUP * ; 5 SQUARE .";
+    const bool ok = forth.eval(program);
+    (void)ok;
+}
+```
+
+Biblioteka nie potrzebuje HAL, systemu operacyjnego, wyjątków, RTTI ani dynamicznej alokacji wewnątrz interpretera. Korzysta ze standardowych nagłówków C++ i tablic o statycznie określonych rozmiarach. Kod użytkownika odpowiada za przechowywanie źródła, terminal UART, harmonogram wykonywania i obsługę błędów.
+
+Duże instancje najlepiej umieszczać w statycznej pamięci, a nie na małym stosie zadania. Stos C++ musi mieć zapas na ramki rekursji.
+
+### 8.5. Backend pamięci STM32
+
+Dla zaufanej konsoli firmware można jawnie wybrać bezpośredni dostęp do adresów:
+
+```cpp
+using Forth = TinyForth<64>;
+static Forth forth(
+    uart_putchar,
+    Forth::directRead,
+    Forth::directWrite
+);
+```
+
+Backend bezpośredni konwertuje 32-bitowy adres na `uintptr_t` i wykonuje dostęp przez wskaźnik `volatile`. Odrzuca adres 0, nieobsługiwane szerokości i niewyrównane komórki. **Nie sprawdza mapy pamięci, uprawnień, poprawności rejestrów ani bezpieczeństwa zapisu.** Nieprawidłowy adres lub szerokość dostępu do peryferium może wywołać fault mikrokontrolera. Odczyt i zapis rejestrów mogą także mieć skutki uboczne.
+
+W oprogramowaniu wywoływanym przez zewnętrznych klientów należy zastosować ograniczony backend, który waliduje dozwolone adresy, szerokość i rodzaj operacji, zamiast używać tych funkcji wprost. TinyForth nie jest sandboxem dla niezaufanego programu.
+
+## 9. Pamięć i ograniczenia
+
+### 9.1. Rozmiary struktur
+
+| Element | Wielkość |
+|---|---|
+| Stos danych | 64 × 4 B = 256 B |
+| Tabela węzłów trie | `N * MaxName + 1` węzłów |
+| Tabela słów | `N + 1` wpisów |
+| Znaczniki pętli | 8 widoków tekstowych na ramkę wykonania |
+| Wywołania | Ramka C++ na poziom interpretacji |
+| Źródło definicji | Pamięć dostarczona przez użytkownika, poza obiektem interpretera |
+| Pamięć danych CLI | 65536 B, poza obiektem interpretera |
+
+Typowy węzeł trie ma 8 bajtów. Przy parametrach domyślnych 64 × 12 + 1 daje 769 węzłów. Rzeczywiste `sizeof(Word)`, `sizeof(Node)`, `sizeof(TinyForth<64>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników, wyrównania oraz kompilatora. W szczególności 64-bitowy Linux i 32-bitowy Cortex-M różnią się rozmiarem widoku tekstowego i wskaźników. Nie należy utożsamiać rozmiaru obiektu ze szczytowym zużyciem stosu C++ ani pamięcią zajmowaną przez tekst źródłowy.
+
+### 9.2. Świadome ograniczenia tej wersji
+
+- Brak bytecode'u i kompilatora; każde wykonanie słowa ponownie skanuje jego tekst i wyszukuje tokeny.
+- Brak `VARIABLE`, `CONSTANT`, `CREATE`, `DOES>`, `ALLOT`, `MARKER` oraz dostępnego w języku stosu powrotów (`>R`, `R>`).
+- Brak podpisanych literałów, innych podstaw liczbowych i obsługi liczb zmiennoprzecinkowych.
+- Brak automatycznej gospodarki pamięcią tekstu, zwalniania nazw i historii redefinicji.
+- Brak pełnego sprawdzania składni i diagnostyki z numerem linii.
+- Brak transakcyjności wykonania: stan stosu, słownika i pamięci może zostać częściowo zmieniony, jeśli późniejsze słowo zwróci błąd.
+- Brak limitu liczby kroków i mechanizmu anulowania nieskończonej pętli.
+- Jedna instancja nie jest przygotowana do równoległego wywoływania z wielu wątków lub przerwań. Nie wykonywać rekurencyjnego `eval()` z funkcji natywnej w celu obejścia limitów; publiczne `eval` rozpoczyna liczenie poziomu od zera.
+- REPL obsługuje kompletne definicje w pojedynczej linii, bez buforowania niedokończonych bloków tekstu.
+
+Testy przeprowadzono na Linuksie. Nie przeprowadzono testów sprzętowych na STM32H5 ani pomiarów czasu wykonania i szczytowego użycia stosu na mikrokontrolerze.
+
+## 10. Przykłady i testowanie
+
+### 10.1. Samodzielne słowo złożone
+
+```forth
+: CUBE DUP DUP * * ;
+3 CUBE . 10 EMIT
+```
+
+Wynik: 27. Przykład nie wymaga biblioteki core.
+
+### 10.2. Warunki, pętle i pamięć
+
+Poniższy program wymaga wczytania `TinyForth-core.fth`.
+
+```forth
+: MAX
+    2DUP - 0< IF
+        NIP
+    ELSE
+        DROP
+    THEN
+;
+( MAX oparty na znaku różnicy jest poprawny, gdy a-b nie przepełnia signed 32 bit. )
+
+7 12 MAX . CR
+
+: PRINT3
+    3 BEGIN DUP . 1- DUP 0= UNTIL DROP
+;
+PRINT3 CR
+
+123 100 !
+100 @ . CR
+```
+
+Wynik:
+
+```text
+12
+3 2 1
+123
+```
+
+### 10.3. Rozszerzanie języka
+
+Własne konstrukcje sterujące mogą powstawać w Forth, stosując generyczny prymityw `?SKIP`:
+
+```forth
+: UNLESS ?SKIP UNLESS - ENDUNLESS | ;
+: ENDUNLESS ;
+0 UNLESS 42 . ENDUNLESS
+1 UNLESS 99 . ENDUNLESS
+```
+
+Wynik: 42. Nazwy otwarcia i zakończenia nie są wbudowane w interpreter. `UNLESS` działa odwrotnie niż `IF`: pomija blok, gdy warunek jest prawdziwy. Zagnieżdżanie obsługiwane jest przez tę samą specyfikację `?SKIP`.
+
+### 10.4. Testy projektu
+
+```bash
+make test
+./tinyforth TinyForth-core.fth example.fth
+```
+
+Makefile sprawdza wykonanie wsadowe ze stdin, utrzymanie definicji i stosu w REPL oraz dostęp do wydzielonej pamięci. Przykład projektu wypisuje 27, 625, −1 oraz sekwencję od 5 do 1.
+
+Dalsze testy przydatne podczas rozwoju: błędne tokeny i przepełnione literały, niedomiar i przepełnienie stosu, dzielenie przez zero, błędne wyrównanie pamięci, zagnieżdżone warunki i pętle, brak znacznika końca, redefinicja słów oraz zachowanie źródeł tekstowych w długiej sesji REPL.
+
+---
+
+**Najważniejsza zasada rozszerzania TinyForth:** ogólna pętla interpretera rozpoznaje wyłącznie słowa i liczby; operacje językowe realizują funkcje natywne i kolejne definicje tekstowe w słowniku.
