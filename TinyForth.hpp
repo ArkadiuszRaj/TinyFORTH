@@ -199,7 +199,9 @@ public:
             const size_t offset = frame.source.size() - frame.input.size() - t.text.size();
             pendingError = Error::None;
             bool ok;
-            if (t.word) {
+            if (t.numeric) ok = push(t.value);
+            else if (t.overflow) ok = fail(Error::NumberOverflow);
+            else if (t.word) {
                 const Word w = words[t.word];
                 if (w.native) {
                     ok = w.native(*this, frame.input);
@@ -218,8 +220,7 @@ public:
                     ok = w.data == UINT32_MAX || push(w.data);
                     if (ok && !w.body.empty()) enter(w.body);
                 }
-            } else if (t.numeric) ok = push(t.value);
-            else ok = fail(t.overflow ? Error::NumberOverflow : Error::UnknownWord);
+            } else ok = fail(Error::UnknownWord);
             if (!ok) {
                 stopWithError(pendingError == Error::None ? Error::NativeFailure : pendingError,
                               t.text, frame.source, offset, level);
@@ -378,7 +379,13 @@ private:
 
     WordIndex define(View name, Word word) {
         if (name.empty() || name.size() > MaxName) return fail(Error::InvalidName);
-        for (char ch : name) if (white(ch)) return fail(Error::InvalidName);
+        Literal literal;
+        for (size_t i = 0; i < name.size(); ++i) {
+            if (white(name[i])) return fail(Error::InvalidName);
+            literal.consume(name[i], i);
+        }
+        // Even an overflowing literal is reserved and cannot name a word.
+        if (literal.complete()) return fail(Error::InvalidName);
 
         // Find the existing prefix and the insertion point in its sorted
         // sibling list. Do not modify the trie until both pools have room.
@@ -421,12 +428,53 @@ private:
         return id;
     }
 
-    // One pass over characters: follow the trie and recognize unsigned decimal.
+    static constexpr Cell digitValue(char ch) {
+        if (ch >= '0' && ch <= '9') return static_cast<Cell>(ch - '0');
+        if (ch >= 'a' && ch <= 'f') return static_cast<Cell>(ch - 'a') + 10u;
+        if (ch >= 'A' && ch <= 'F') return static_cast<Cell>(ch - 'A') + 10u;
+        return UINT32_MAX;
+    }
+
+    // Shared by token scanning and name validation. Syntax remains independent
+    // of overflow because a later non-digit can still turn a number into a word.
+    struct Literal {
+        bool numeric = true, digits = false, negative = false, overflow = false;
+        Cell value = 0, radix = 10, maxValue = UINT32_MAX / 10u;
+
+        bool complete() const { return numeric && digits; }
+
+        void consume(char ch, size_t pos) {
+            if (!numeric) return;
+            if (negative) numeric = false; // The sign must be the last character.
+            else if (ch == '-') {
+                negative = true;
+                numeric = digits;
+            } else if (pos == 0 && ch == '0') {
+                radix = 8; maxValue = UINT32_MAX / 8u;
+                digits = true;
+            } else if (pos == 1 && radix == 8 && ch == 'b') {
+                radix = 2; maxValue = UINT32_MAX / 2u;
+                digits = false;
+            } else if (pos == 1 && radix == 8 && (ch == 'x' || ch == 'h')) {
+                radix = 16; maxValue = UINT32_MAX / 16u;
+                digits = false;
+            } else {
+                const Cell d = digitValue(ch);
+                if (d >= radix) { numeric = false; return; }
+                digits = true;
+                const Cell next = value * radix + d;
+                if (value > maxValue || next < d) overflow = true;
+                else if (!overflow) value = next;
+            }
+        }
+    };
+
+    // Follow the trie and recognize literals in one pass.
     Token scan(View& src) const {
         skipWhite(src);
         NodeIndex node = 0;
-        bool match = true, numeric = true, overflow = false;
-        Cell value = 0;
+        bool match = true;
+        Literal literal;
         size_t len = 0;
 
         for (; len < src.size() && !white(src[len]); ++len) {
@@ -435,15 +483,13 @@ private:
                 node = child(node, ch);
                 match = node != 0;
             }
-            if (ch >= '0' && ch <= '9') {
-                const Cell d = static_cast<Cell>(ch - '0');
-                if (value > (UINT32_MAX - d) / 10u) overflow = true;
-                else if (!overflow) value = value * 10u + d;
-            } else numeric = false;
+            literal.consume(ch, len);
         }
-
+        const bool numeric = literal.complete();
+        const bool overflow = literal.overflow || (literal.negative && literal.value > 0x80000000u);
         Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
-                numeric && !overflow && len != 0, numeric && overflow, value};
+                numeric && !overflow, numeric && overflow,
+                literal.negative ? Cell{0} - literal.value : literal.value};
         src.remove_prefix(len);
         return t;
     }

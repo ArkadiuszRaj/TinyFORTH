@@ -7,7 +7,8 @@
 : CONSTANT CREATE , DOES> @ ;
 
 : 1+     1 + ;
-: 1-     1 - ;
+( The token 1- is the literal -1, hence the name DEC. )
+: DEC    1 - ;
 : NEGATE 0 SWAP - ;
 
 : 2DUP   OVER OVER ;
@@ -42,7 +43,7 @@
 ;
 
 : COUNTDOWN
-    BEGIN DUP . 1- DUP 0= UNTIL DROP
+    BEGIN DUP . DEC DUP 0= UNTIL DROP
 ;
 
 : COUNTUP
@@ -51,7 +52,7 @@
 
 : DEMO
     5 QUAD .
-    0 1- .
+    1- .
     123 NEGATE .
     17 5 / .
     17 5 MOD .

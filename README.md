@@ -40,6 +40,20 @@ linii. Tekst wszystkich linii jest przechowywany do końca sesji.
 Na Linuksie @, !, C@ i C! pracują na wydzielonej pamięci 64 KiB;
 adresy są offsetami, a nie fizycznymi adresami procesu.
 
+## Literały liczbowe
+
+Podstawę wyznacza początek liczby, a znak minus stoi na jej końcu:
+
+| Zapis | Wartość |
+| --- | --- |
+| `123`, `123-` | 123, −123 |
+| `017` | 15 (ósemkowo) |
+| `0b1010` | 10 (dwójkowo) |
+| `0x40020000`, `0h40020000` | szesnastkowo |
+
+Literał ma pierwszeństwo przed słowem, dlatego `1-` oznacza −1,
+a zmniejszenie o jeden to `DEC`. [Pełne zasady](TinyForth-reference.md#22-wyszukiwanie-i-liczby).
+
 ## CREATE i DOES>
 
 Wbudowane słowo `CREATE` tworzy nowe słowo, które po wywołaniu odkłada
@@ -102,6 +116,10 @@ i libgcc, ale nie libstdc++ ani własnej atrapy `std::terminate()`.
 | Cortex-M0 (STM32F0) | `-O3` | 27900 | 27600 | 3608 | 3604 |
 | Cortex-M33 (STM32H5) | `-Os` | 7116 | 6992 | 3604 | 3600 |
 | Cortex-M33 (STM32H5) | `-O3` | 23464 | 23232 | 3608 | 3604 |
+
+Tabela pochodzi sprzed rozszerzenia literałów. W porównaniu obu wersji
+na GCC 13.2.1 rozszerzenie dodało przy `-Os` 300 B Flash (M0) i 324 B (M33),
+a SRAM się nie zmienił.
 
 Sam obiekt `TinyForth<>` zajmuje 3600 B we wszystkich wariantach.
 Dodatkowe 4 B przy `-O3` wynikają z wyrównania sekcji `.bss`.

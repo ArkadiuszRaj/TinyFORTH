@@ -62,10 +62,11 @@ flowchart TD
     remain -->|Tak| budget{"Pozostał budżet?"}
     budget -->|Nie| paused(["Running: zachowaj kontekst"])
     budget -->|Tak| read["Pobierz token"]
-    read --> word{"Słowo w trie?"}
-    word -->|Nie| number{"Liczba?"}
-    number -->|Nie| error(["Failed: diagnostyka"])
+    read --> number{"Literał?"}
     number -->|Tak| push["Umieść liczbę na stosie"]
+    number -->|Poza zakresem| error(["Failed: diagnostyka"])
+    number -->|Nie| word{"Słowo w trie?"}
+    word -->|Nie| error
     word -->|Tak| native{"Słowo natywne?"}
     native -->|Tak| invoke["Wywołaj funkcję z wejściem"]
     native -->|Nie| body["Opcjonalnie odłóż adres danych<br/>i dodaj ramkę treści"]
@@ -104,12 +105,27 @@ Komentarz zaczyna się tokenem `(` i kończy pierwszym następującym znakiem `)
 
 Przy odczycie kolejnych znaków tokenizer:
 - przesuwa wskaźnik po trie, dopóki istnieje pasująca ścieżka;
-- równolegle sprawdza, czy wszystkie znaki są cyframi ASCII, i oblicza wartość dziesiętną;
-- na końcu tokenu preferuje znalezione słowo słownikowe przed rozpoznaną liczbą.
+- równolegle sprawdza składnię literału i oblicza jego wartość;
+- na końcu tokenu preferuje poprawny literał przed słowem słownikowym.
 
-Niepoprawna nazwa nie staje się liczbą tylko dlatego, że rozpoczyna się cyfrą. Przykładowo `1-` to słowo słownikowe, a `123` to literał, o ile nie został przesłonięty słowem o tej nazwie.
+| Zapis | Podstawa | Wartość |
+|---|---|---|
+| `123`, `123-` | dziesiętna | 123, −123 |
+| `017`, `017-` | ósemkowa (początkowe `0`) | 15, −15 |
+| `0b1010` | dwójkowa | 10 |
+| `0xFF`, `0hFF`, `0xFF-` | szesnastkowa | 255, 255, −255 |
 
-Akceptowany zakres literałów: **0–4294967295** (`UINT32_MAX`). Przepełnienie podczas odczytu liczby powoduje błąd. Nie obsługujemy bezpośrednio znaków liczby (`-123`, `+123`), zapisu szesnastkowego ani zmiennoprzecinkowego.
+Znak `-` stoi **na końcu** literału. Prefiksy `b`, `x` i `h` są małymi literami,
+cyfry `A`–`F` mogą być małe lub wielkie. Zero wiodące zmienia podstawę: `010` to 8.
+
+Token zaczynający się cyfrą, który nie jest poprawnym literałem, pozostaje
+zwykłą nazwą: `0=`, `1+` i `2DUP` to słowa, a `08`, `0x` i `0b2` dają błąd
+nieznanego słowa, o ile nie zostały zdefiniowane. `1-` to literał −1;
+zmniejszenie o jeden wykonuje `DEC` z biblioteki core.
+Nazwy będącej literałem nie można zdefiniować (`InvalidName`), więc znaczenie
+liczb nie zależy od zawartości słownika.
+
+Zakres bez znaku: **0–4294967295** (`UINT32_MAX`), z końcowym `-` moduł do **2147483648**. Przekroczenie w dowolnej podstawie powoduje błąd `NumberOverflow`. Nie obsługujemy znaku na początku (`-123`, `+123`) ani zapisu zmiennoprzecinkowego. Słowo `.` wypisuje znak na początku (`-5`), więc takiego wyniku nie można wczytać z powrotem jako literału.
 
 ### 2.3. Reprezentacja wartości
 
@@ -122,7 +138,7 @@ Komórka stosu ma zawsze 32 bity. Dodawanie, odejmowanie i mnożenie działają 
 | Zapis po dołączeniu biblioteki core | Bity w komórce | Interpretacja ze znakiem |
 |---|---|---|
 | `0` | `0x00000000` | 0 |
-| `0 1-` | `0xFFFFFFFF` | −1 |
+| `1-` | `0xFFFFFFFF` | −1 |
 | `123 NEGATE` | `0xFFFFFF85` | −123 |
 | `2147483648` | `0x80000000` | −2147483648 |
 
@@ -384,7 +400,7 @@ ani rekursji.
 | `*` | `( a b -- a*b )` | Mnożenie modulo 2³². | `7 3 * .` → 21 |
 | `/` | `( a b -- q )` | Dzielenie ze znakiem, wynik obcinany w kierunku zera. | `7 3 / .` → 2 |
 
-Przykład bez literału ujemnego: `0 7 - 3 / .` → −2.
+Przykład z literałem ujemnym: `7- 3 / .` → −2.
 
 `/` sprawdza dzielnik zero i przepełnienie INT32_MIN / −1. W razie tych błędów nie usuwa argumentów ze stosu. Pozostałe trzy operacje arytmetyczne nie zgłaszają błędu przepełnienia — wynik zawija się w obrębie 32 bitów.
 
@@ -545,7 +561,7 @@ Przykład:
 ```forth
 3 BEGIN
     DUP .
-    1-
+    DEC
     DUP 0=
 UNTIL DROP
 ( Wynik: 3 2 1 )
@@ -600,7 +616,7 @@ i odczytuje ją przy każdym wywołaniu utworzonego słowa.
 | Słowo | Efekt na stosie | Definicja / działanie |
 |---|---|---|
 | `1+` | `( a -- a+1 )` | `1 +` |
-| `1-` | `( a -- a-1 )` | `1 -` |
+| `DEC` | `( a -- a-1 )` | `1 -` (token `1-` to literał −1) |
 | `NEGATE` | `( a -- -a )` | `0 SWAP -` |
 | `2DUP` | `( a b -- a b a b )` | `OVER OVER` |
 | `2DROP` | `( a b -- )` | `DROP DROP` |
@@ -672,7 +688,7 @@ printf '5 QUAD . CR\n' | ./tinyforth TinyForth-core.fth -
 
 Można podać dowolną liczbę plików. Są odczytywane i wykonywane w podanej kolejności, w tej samej instancji interpretera. Argument `-` odczytuje całe stdin do EOF. Błąd odczytu lub wykonania zatrzymuje tryb wsadowy z kodem wyjścia 1.
 
-Plik core nie jest ładowany automatycznie. Jeśli program używa `IF`, `MOD`, `1-` itd., należy wczytać bibliotekę przed nim lub samodzielnie zdefiniować potrzebne słowa.
+Plik core nie jest ładowany automatycznie. Jeśli program używa `IF`, `MOD`, `DEC` itd., należy wczytać bibliotekę przed nim lub samodzielnie zdefiniować potrzebne słowa.
 
 ### 7.3. REPL
 
@@ -996,7 +1012,7 @@ dla `CREATE` ani pamięcią zajmowaną przez tekst źródłowy.
 
 - Brak bytecode'u i kompilatora; każde wykonanie słowa ponownie skanuje jego tekst i wyszukuje tokeny.
 - Brak `MARKER` oraz dostępnego w języku stosu powrotów (`>R`, `R>`).
-- Brak podpisanych literałów, innych podstaw liczbowych i obsługi liczb zmiennoprzecinkowych.
+- Brak znaku na początku literału i obsługi liczb zmiennoprzecinkowych.
 - Brak automatycznej gospodarki pamięcią tekstu, zwalniania nazw i historii redefinicji.
 - Brak pełnego sprawdzania składni i diagnostyki z numerem linii.
 - Brak transakcyjności wykonania: stan stosu, słownika i pamięci może zostać częściowo zmieniony, jeśli późniejsze słowo zwróci błąd.
@@ -1034,7 +1050,7 @@ Poniższy program wymaga wczytania `TinyForth-core.fth`.
 7 12 MAX . CR
 
 : PRINT3
-    3 BEGIN DUP . 1- DUP 0= UNTIL DROP
+    3 BEGIN DUP . DEC DUP 0= UNTIL DROP
 ;
 PRINT3 CR
 

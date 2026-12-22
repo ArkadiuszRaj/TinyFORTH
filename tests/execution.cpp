@@ -66,7 +66,7 @@ static bool loopsAndScopes() {
     // Both conditions and loop marks survive yields.
     CHECK(f.start(": BRANCH DUP 0= IF DROP 77 ELSE 2 * THEN ; 0 BRANCH 3 BRANCH"));
     CHECK(drain(f, 1) && top(f, 6) && top(f, 77));
-    CHECK(f.start(": COUNT 3 BEGIN 2 BEGIN 1- DUP 0= UNTIL DROP 1- DUP 0= UNTIL ; COUNT"));
+    CHECK(f.start(": COUNT 3 BEGIN 2 BEGIN DEC DUP 0= UNTIL DROP DEC DUP 0= UNTIL ; COUNT"));
     CHECK(drain(f, 1) && top(f, 0));
     CHECK(f.start(": FOREVER BEGIN AGAIN ; FOREVER"));
     for (size_t i = 0; i < 64; ++i) CHECK(f.step(3) == Status::Running);
@@ -163,6 +163,47 @@ static bool diagnostics() {
     return true;
 }
 
+static bool literals() {
+    using Forth = TinyForth<>;
+    using Error = Forth::Error;
+    Forth f;
+    struct { const char* text; uint32_t value; } const good[] = {
+        {"0", 0}, {"0-", 0}, {"00", 0}, {"123", 123}, {"123-", 0u - 123u}, {"1-", UINT32_MAX},
+        {"017", 15}, {"017-", 0u - 15u}, {"0b1010", 10}, {"0b1-", UINT32_MAX},
+        {"0x40020000", 0x40020000u}, {"0h40020000", 0x40020000u},
+        {"0xdeadBEEF", 0xdeadbeefu}, {"0xFF-", 0u - 255u}, {"0x0b1", 0xb1},
+        {"4294967295", UINT32_MAX}, {"037777777777", UINT32_MAX}, {"0xFFFFFFFF", UINT32_MAX},
+        {"0b11111111111111111111111111111111", UINT32_MAX}, {"0x00000000001", 1},
+        {"2147483648-", 0x80000000u}, {"0x80000000-", 0x80000000u},
+    };
+    for (const auto& [text, value] : good) {
+        if (!f.eval(text) || !top(f, value) || f.depth()) {
+            std::fprintf(stderr, "literal %s\n", text);
+            return false;
+        }
+        CHECK(!f.defineText(text, "1")); // A literal cannot be a word name.
+    }
+    for (const char* text : {"4294967296", "4294967300", "99999999999", "040000000000", "0x100000000",
+                             "0b100000000000000000000000000000000",
+                             "2147483649-", "0xFFFFFFFF-", "4294967296-"}) {
+        CHECK(!f.eval(text) && f.lastError() == Error::NumberOverflow && !f.depth());
+        CHECK(!f.defineText(text, "1"));
+    }
+    for (const char* text : {"08", "0x", "0h", "0b", "0b2", "0x-", "0xG", "0X1", "1--", "1-2",
+                             "-1", "12A", "FF", "0b1x", "x1"})
+        CHECK(!f.eval(text) && f.lastError() == Error::UnknownWord && !f.depth());
+    // Digit-leading names that are not literals still come from the trie.
+    CHECK(f.eval("0 0= 1- 0<") && top(f, UINT32_MAX) && top(f, UINT32_MAX));
+    CHECK(f.eval(": 2DUP OVER OVER ; : 08 80 ; 08") && top(f, 80));
+    CHECK(f.eval("5 1- -") && top(f, 6)); // The bare minus remains a word.
+    const auto words = f.wordCount(), nodes = f.nodeCount();
+    CHECK(!f.eval(": 1- 1 - ;") && f.lastError() == Error::InvalidName);
+    CHECK(!f.eval("CREATE 0x10") && f.lastError() == Error::InvalidName);
+    CHECK(f.wordCount() == words && f.nodeCount() == nodes);
+    CHECK(f.eval(": M 0x10 3- + ; M") && top(f, 13));
+    return true;
+}
+
 int main() {
-    return !(stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
+    return !(literals() && stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
 }
