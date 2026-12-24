@@ -186,6 +186,20 @@ indeks 0 jest korzeniem). Potomków wyszukuje się liniowo w posortowanej
 bajtowo liście jednokierunkowej, nie w pełnej tablicy alfabetu. Gdy znak
 na liście jest już większy od szukanego, wyszukiwanie można zakończyć.
 
+Słownik składa się z dwóch drzew o tej samej budowie:
+
+- **FLASH:** 37 prymitywów. Drzewo (111 węzłów) i tablicę wskaźników
+  do funkcji tworzy kompilator w funkcji `consteval`; konstruktor niczego
+  nie kopiuje. W kodzie jest to `static constexpr Rom rom`.
+- **RAM:** słowa dodane przez `:`, `CREATE`, `add()` i `defineText()`.
+
+Skaner idzie po obu drzewach w jednym przejściu, a słowo z RAM ma pierwszeństwo.
+Korzeń we FLASH ma 26 potomków, dlatego pierwszy znak wskazuje gałąź przez
+tablicę `Rom::first` (96 B, ASCII 32–127), a dopiero kolejne znaki szukane są
+na listach. Skaner literałów działa tylko dla tokenów zaczynających się cyfrą.
+Dodając prymityw w `builtins()`, trzeba zaktualizować `BuiltinWords`
+i `BuiltinNodes`; niezgodność zatrzymuje kompilację.
+
 Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego.
 Treść słowa tekstowego nie jest jednak kopiowana.
 
@@ -223,14 +237,15 @@ flowchart TD
 
 Dla czytelności pominięto pozostałe słowa i odnośniki zerowe. Strzałki
 ciągłe reprezentują `child`, przerywane — `sibling`. Dzięki kolejności
-`O → R → U` przejście przez trie używane w `WORDS` wypisuje nazwy
+`O → R → U` wspólne przejście przez oba drzewa w `WORDS` wypisuje nazwy
 w porządku leksykograficznym, bez sortowania i dodatkowej tablicy nazw.
 
 Pule węzłów i słów mają niezależne, statyczne rozmiary. Przed dodaniem
 nazwy interpreter znajduje istniejący prefiks oraz sprawdza zapas obu pul.
 Brak miejsca nie pozostawia częściowo utworzonej ścieżki. Redefinicja istniejącej
-nazwy nie przydziela nowych węzłów ani wpisów i jest możliwa nawet przy
-całkowicie zapełnionych pulach.
+nazwy z RAM nie przydziela nowych węzłów ani wpisów i jest możliwa nawet przy
+całkowicie zapełnionych pulach. Pierwsza redefinicja prymitywu, np. `DUP`,
+tworzy słowo w RAM, więc wymaga wolnego wpisu i węzłów.
 
 ### 3.2. Definicje tekstowe
 
@@ -293,7 +308,7 @@ w Forth stosu powrotów.
 
 ## 4. Referencja 37 prymitywów
 
-Wszystkie poniższe słowa są rejestrowane przez konstruktor `TinyForth`. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
+Wszystkie poniższe słowa znajdują się w stałym słowniku we FLASH. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
 
 ### 4.1. Definiowanie, pamięć danych i komentarze — 7 słów
 
@@ -599,7 +614,7 @@ nie narzuca limitu czasu; dla sterowania przez scheduler należy użyć
 
 ## 6. Referencja biblioteki Forth
 
-Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw. Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw (37 z FLASH i 30 z RAM). Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
 
 `CELLS` przelicza komórki na bajty, `CELL+` dodaje rozmiar jednej komórki.
 `VARIABLE` rezerwuje komórkę bez inicjalizacji, `CONSTANT` zapisuje wartość
@@ -734,22 +749,22 @@ class TinyForth;
 
 | Parametr | Domyślnie | Znaczenie |
 |---|---:|---|
-| `N` | 80 | Maksymalna liczba **różnych nazw**, w tym 37 słów natywnych. |
+| `N` | 80 | Maksymalna liczba **różnych nazw dodanych w RAM**, bez 37 wbudowanych. |
 | `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
 | `MaxDepth` | 16 | Maksymalny poziom zagnieżdżenia wywołań, od 0 w buforze głównym. |
-| `MaxNodes` | 256 | Maksymalna liczba węzłów trie, łącznie z korzeniem. |
+| `MaxNodes` | 256 | Maksymalna liczba węzłów trie w RAM, łącznie z korzeniem. |
 | `StackSize` | 64 | Liczba 32-bitowych komórek stosu danych. |
 | `MaxMarks` | 8 | Liczba znaczników pętli w każdej ramce. |
 
-Warunki statyczne: `37 <= N <= 65535`, `MaxName >= 7`,
-`111 <= MaxNodes <= 65536` (37 prymitywów zajmuje 111 węzłów z korzeniem),
+Warunki statyczne: `1 <= N <= 65535`, `MaxName >= 7`,
+`2 <= MaxNodes <= 65536`,
 `1 <= StackSize <= UINT32_MAX`, `MaxDepth < SIZE_MAX`.
 `MaxMarks = 0` wyłącza znaczniki, a `MaxDepth = 0` pozwala tylko na poziom główny.
 `N` i `MaxNodes` są niezależnymi limitami; wyczerpanie któregokolwiek
 uniemożliwia dodanie słowa wymagającego nowych zasobów. Można dobrać je
 do rzeczywistej liczby nazw i ich wspólnych prefiksów. Program linuksowy
-instancjonuje `TinyForth<256, 12, 16, 3073>`, zachowując dotychczasową
-pojemność 256 nazw i pulę 256 × 12 + 1 węzłów.
+instancjonuje `TinyForth<256, 12, 16, 3073>`, czyli 256 nazw
+dodanych w RAM i pulę 256 × 12 + 1 węzłów.
 
 ```cpp
 using Cell = uint32_t;
@@ -764,7 +779,7 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 
 | API | Wynik / znaczenie |
 |---|---|
-| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter i rejestruje 37 prymitywów. |
+| `TinyForth(Emit out = nullptr, Read rd = nullptr, Write wr = nullptr)` | Tworzy interpreter; 37 prymitywów jest dostępnych od razu. |
 | `TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)` | Ustawia początek i wyłączną granicę obszaru danych. |
 | `start(View source)` | Rozpoczyna program bez wykonywania tokenów. Zwraca `false`, jeśli inny program jest w toku. |
 | `step(size_t n = 1)` | Wykonuje do n tokenów i zwraca `Status`. |
@@ -778,12 +793,13 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 | `errorMessage(Error)` | Statyczny opis kodu błędu. |
 | `add(View name, Native fn)` | Rejestruje funkcję natywną; `false` dla pustej funkcji, błędnej nazwy lub braku miejsca w słowniku. |
 | `defineText(View name, View body)` | Rejestruje tekst definicji bez kopiowania, nawet z pustą treścią. |
-| `nextToken(View& input) const` | Pobiera kolejny token i przesuwa wejście; pusty widok na końcu. |
+| `nextToken(View& input) const` | Pobiera tekst kolejnego tokenu i przesuwa wejście, bez szukania w słowniku; pusty widok na końcu. |
 | `push(Cell v)` | Dodaje komórkę na stos; `false` w razie przepełnienia. |
 | `pop(Cell& v)` | Zdejmuje komórkę; `false` dla pustego stosu. |
 | `depth() const` | Liczba komórek na stosie. |
-| `wordCount() const` | Liczba zajętych wpisów słownika. |
-| `nodeCount() const` | Liczba zajętych węzłów trie, wliczając korzeń. |
+| `wordCount() const` | Liczba zajętych wpisów słownika w RAM, bez wbudowanych. |
+| `nodeCount() const` | Liczba zajętych węzłów trie w RAM, wliczając korzeń. |
+| `builtinCount()` | Liczba prymitywów we FLASH (37). |
 | `wordCapacity()` | Statyczna pojemność tabeli słów (`N`). |
 | `nodeCapacity()` | Statyczna pojemność puli węzłów (`MaxNodes`). |
 | `nodeSize()` | Statyczna funkcja zwracająca `sizeof(Node)` w bajtach. |
@@ -951,8 +967,9 @@ W oprogramowaniu wywoływanym przez zewnętrznych klientów należy zastosować 
 | Element | Wielkość |
 |---|---|
 | Stos danych | `StackSize × 4 B` (domyślnie 256 B) |
-| Tabela węzłów trie | `MaxNodes` węzłów |
-| Tabela słów | `N + 1` wpisów |
+| Tabela węzłów trie | `MaxNodes` węzłów w RAM |
+| Tabela słów | `N + 1` wpisów w RAM |
+| Prymitywy (FLASH) | 111 węzłów × 4 B + 37 wskaźników + 96 B tablicy = 688 B na ARM |
 | Znaczniki pętli | `MaxMarks × sizeof(size_t)` na ramkę |
 | Wywołania | `(MaxDepth + 1) × frameSize()` w obiekcie |
 | Źródło definicji | Pamięć dostarczona przez użytkownika, poza obiektem interpretera |
@@ -978,12 +995,12 @@ interpretera, i wynika zarówno z węższych indeksów, jak i mniejszej,
 niezależnie dobieranej pojemności. Domyślna konfiguracja nie gwarantuje
 miejsca na 80 dowolnych, niezależnych nazw o długości 12 bajtów.
 
-Stan słownika dla dostarczonej biblioteki:
+Stan słownika w RAM dla dostarczonej biblioteki:
 
 | Stan | Zajęte słowa | Zajęte węzły (z korzeniem) |
 |---|---:|---:|
-| Po konstrukcji | 37 | 111 |
-| Po wczytaniu `TinyForth-core.fth` | 67 | 213 |
+| Po konstrukcji | 0 | 1 |
+| Po wczytaniu `TinyForth-core.fth` | 30 | 114 |
 | Domyślne pojemności | 80 | 256 |
 
 Do większych programów można np. wybrać `TinyForth<96, 12, 16, 384>`
@@ -998,8 +1015,7 @@ samego `sizeof` nie uwzględnia wcześniejszego zużycia stosu.
 Rozmiary ramki i obiektu można odczytać przez `frameSize()` i `sizeof`.
 Na Linuksie x64 (GCC 14.2) pomiar wersji krokowej daje 112 B na ramkę
 i 5912 B na całą domyślną instancję. Dla typowego 32-bitowego ABI Cortex-M
-szacunek wynosi 56 B na ramkę i około 3600 B na obiekt (w tym 17 ramek =
-952 B). Nie jest to pomiar z kompilacji ARM.
+ramka ma 56 B (17 ramek = 952 B), a obiekt 3600 B według pomiaru ELF-ów w README.
 
 Rzeczywiste rozmiary `sizeof(Word)`, `nodeSize()`,
 `sizeof(TinyForth<>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników,

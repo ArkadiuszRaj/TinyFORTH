@@ -90,36 +90,41 @@ Backend bezpośredniego dostępu do pamięci powinien być stosowany
 wyłącznie z zaufanym kodem i prawidłowymi adresami peryferiów.
 
 Tekst definicji, w tym fragmenty po `DOES>`, może pozostawać w FLASH
-jako `static constexpr char[]`. Słownik i dane są zapisywane w RAM.
+jako `static constexpr char[]`. Słownik 37 prymitywów buduje kompilator
+i również pozostaje on w FLASH. Dodane słowa i dane są zapisywane w RAM.
 Przy `directRead` lub `directWrite` podaj w konstruktorze początek
 i wyłączną granicę wydzielonej pamięci RAM, aby włączyć alokację.
 [Przykład konfiguracji](TinyForth-reference.md#85-backend-pamięci-stm32).
 Pule słów, węzłów i stosów mają niezależne, statyczne rozmiary:
 `TinyForth<N, MaxName, MaxDepth, MaxNodes, StackSize, MaxMarks>`.
-Domyślne `TinyForth<>` mieści 80 nazw, 256 węzłów (4 B na węzeł),
+Limity dotyczą tylko RAM, prymitywy ich nie zużywają.
+Domyślne `TinyForth<>` mieści 80 dodanych nazw, 256 węzłów (4 B na węzeł),
 64 komórki stosu i 17 ramek z ośmioma znacznikami każda.
-Po załadowaniu biblioteki zajętych jest 67 wpisów i 213 węzłów.
+Po załadowaniu biblioteki zajętych jest 30 wpisów i 114 węzłów.
 Szczegóły: [budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
 [rozmiary struktur](TinyForth-reference.md#91-rozmiary-struktur).
 
 ### Rozmiar po linkowaniu: Cortex-M0 i Cortex-M33
 
-Pomiar: Arm GNU GCC 14.2.1, Thumb, `-mfloat-abi=soft`, bez LTO,
+Pomiar: Arm GNU GCC 13.2.1, Thumb, `-mfloat-abi=soft`, bez LTO,
 z `--gc-sections`. Próbka używa domyślnego `TinyForth<>`, pełnego
 `TinyForth-core.fth` i programu `5 QUAD 6 SQUARE` wykonywanego porcjami
 przez `step(1)`. Tekst Forth jest w Flash. Linkowanie używa newlib
-i libgcc, ale nie libstdc++ ani własnej atrapy `std::terminate()`.
+i libgcc, bez libstdc++. Na tej wersji GCC do próbki trzeba było dodać
+słabą atrapę `std::terminate()`; skrypt w repozytorium jej nie zawiera.
 
 | Rdzeń STM32 | Flaga | Flash ELF | Przyrost Flash | Statyczny SRAM ELF | Przyrost SRAM |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Cortex-M0 (STM32F0) | `-Os` | 8636 | 8512 | 3604 | 3600 |
-| Cortex-M0 (STM32F0) | `-O3` | 27900 | 27600 | 3608 | 3604 |
-| Cortex-M33 (STM32H5) | `-Os` | 7116 | 6992 | 3604 | 3600 |
-| Cortex-M33 (STM32H5) | `-O3` | 23464 | 23232 | 3608 | 3604 |
+| Cortex-M0 (STM32F0) | `-Os` | 9116 | 8992 | 3604 | 3600 |
+| Cortex-M0 (STM32F0) | `-O3` | 14328 | 14024 | 3608 | 3604 |
+| Cortex-M33 (STM32H5) | `-Os` | 7568 | 7444 | 3604 | 3600 |
+| Cortex-M33 (STM32H5) | `-O3` | 11780 | 11548 | 3608 | 3604 |
 
-Tabela pochodzi sprzed rozszerzenia literałów. W porównaniu obu wersji
-na GCC 13.2.1 rozszerzenie dodało przy `-Os` 300 B Flash (M0) i 324 B (M33),
-a SRAM się nie zmienił.
+Wersja z prymitywami rejestrowanymi w RAM zajmowała w tych samych
+warunkach 9372, 22860, 7856 i 18644 B Flash przy tym samym SRAM.
+Skaner przeszukuje teraz dwa drzewa, ale pierwszy znak we FLASH znajduje
+przez tablicę. W QEMU (Cortex-M4) prosta pętla wykonuje o 13% (`-Os`)
+lub 11% (`-O3`) mniej instrukcji niż w wersji z jednym drzewem w RAM.
 
 Sam obiekt `TinyForth<>` zajmuje 3600 B we wszystkich wariantach.
 Dodatkowe 4 B przy `-O3` wynikają z wyrównania sekcji `.bss`.

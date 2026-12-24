@@ -18,15 +18,15 @@ static std::string printed;
 static void emit(char ch) { printed += ch; }
 
 static bool smallPools() {
-    using Forth = TinyForth<39, 12, 16, 113>;
+    using Forth = TinyForth<2, 12, 16, 3>;
     static_assert(Forth::nodeSize() == 4);
     Forth f(emit);
-    CHECK(f.wordCount() == 37 && f.nodeCount() == 111);
+    CHECK(f.wordCount() == 0 && f.nodeCount() == 1 && Forth::builtinCount() == 37);
     CHECK(!f.defineText("YZA", "3")); // Would need three nodes; only two remain.
-    CHECK(f.wordCount() == 37 && f.nodeCount() == 111);
+    CHECK(f.wordCount() == 0 && f.nodeCount() == 1);
     CHECK(!f.eval("YZA"));
     CHECK(f.eval(": YZ 2 ;"));
-    CHECK(f.nodeCount() == 113 && f.wordCount() == 38);
+    CHECK(f.nodeCount() == 3 && f.wordCount() == 1);
     CHECK(!f.eval("Y")); // The prefix isn't yet a word.
     CHECK(!f.defineText("YX", "3"));
     CHECK(f.eval(": Y 1 ; Y YZ") && top(f, 2) && top(f, 1));
@@ -36,14 +36,44 @@ static bool smallPools() {
     CHECK(f.eval("WORDS"));
     CHECK(printed == "! ( * + , - . / 0< 0= : ?BACK ?SKIP ?UNMARK @ ALLOT AND C! C@ CREATE DEPTH DOES> DROP DUP EMIT HERE INVERT LSHIFT MARK OR OVER PICK ROT RSHIFT SWAP WORDS XOR Y YZ\n");
 
-    TinyForth<37> fullWords;
-    CHECK(!fullWords.defineText("ZZZ", "1"));
-    CHECK(fullWords.nodeCount() == 111 && fullWords.wordCount() == 37);
+    // Redefining a built-in takes a RAM word, which hides the FLASH one.
+    TinyForth<1> fullWords(emit);
+    CHECK(fullWords.eval("7 DUP") && top(fullWords, 7) && top(fullWords, 7));
+    CHECK(fullWords.eval(": DUP 41 ; DUP") && top(fullWords, 41));
+    CHECK(fullWords.nodeCount() == 4 && fullWords.wordCount() == 1);
+    CHECK(!fullWords.defineText("ZZZ", "1") && !fullWords.defineText("DROP", "1"));
+    CHECK(fullWords.nodeCount() == 4 && fullWords.wordCount() == 1);
     CHECK(fullWords.eval(": DUP 42 ; DUP") && top(fullWords, 42));
+    CHECK(fullWords.eval("5 DROP") && fullWords.depth() == 0);
+    CHECK(TinyForth<1>().eval("7 DUP")); // The FLASH dictionary is untouched.
+    printed.clear();
+    CHECK(fullWords.eval("WORDS") && printed.find(" DROP DUP EMIT ") != printed.npos);
+    // RAM prefixes and extensions of FLASH names, in merged sorted order.
+    TinyForth<4> mixed(emit);
+    CHECK(mixed.eval(": DU 1 ; : DUPE 2 ; : ZZ 3 ; : ! 4 ; DU DUPE ZZ !"));
+    CHECK(top(mixed, 4) && top(mixed, 3) && top(mixed, 2) && top(mixed, 1));
+    printed.clear();
+    CHECK(mixed.eval("WORDS") && printed.starts_with("! ( ") &&
+          printed.find(" DROP DU DUP DUPE EMIT ") != printed.npos && printed.ends_with(" XOR ZZ\n"));
     // Both failed attempts must leave dictionary capacity unchanged.
     CHECK(!fullWords.defineText("", ""));
     CHECK(!fullWords.defineText("Bad Name", ""));
-    CHECK(fullWords.nodeCount() == 111);
+    CHECK(fullWords.nodeCount() == 4);
+    return true;
+}
+
+// The first character is looked up in a table covering ASCII 32..127 only.
+static bool firstCharacter() {
+    using Error = TinyForth<>::Error;
+    TinyForth<> f;
+    for (int c = 33; c < 256; ++c) {
+        const char name[] = {static_cast<char>(c), '~', '~'};
+        const std::string_view word(name, sizeof name);
+        CHECK(!f.eval(word) && f.lastError() == Error::UnknownWord);
+    }
+    CHECK(f.defineText("\x7f", "1") && f.defineText("\x80", "2") && f.defineText("\xff", "3"));
+    CHECK(f.eval("\x7f \x80 \xff") && top(f, 3) && top(f, 2) && top(f, 1));
+    CHECK(f.eval("5 6 XOR") && top(f, 3) && f.eval("5 6 !") == false);
     return true;
 }
 
@@ -107,13 +137,13 @@ static bool readonlySource() {
         CHECK(status == TinyForth<>::Status::Done);
         CHECK(top(f, 8) && top(f, 4)); // Redefinition must associate this invocation.
         CHECK(f.eval("A") && top(f, 8)); // DOES> still references the source.
-        CHECK(f.wordCount() == 39 && f.depth() == 0);
+        CHECK(f.wordCount() == 2 && f.depth() == 0);
     }
     CHECK(munmap(page, sizeof program) == 0);
     return true;
 }
 
 int main() {
-    return !(smallPools() && nodeBoundary<256>() && nodeBoundary<257>() &&
+    return !(smallPools() && firstCharacter() && nodeBoundary<256>() && nodeBoundary<257>() &&
              wordBoundary<255>() && wordBoundary<256>() && readonlySource());
 }

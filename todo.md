@@ -1,7 +1,7 @@
 # TinyForth — dalszy rozwój
 
 Interpreter ma 37 prymitywów C++ i 30 słów w bibliotece podstawowej.
-Źródło może pozostawać w FLASH. Słownik, ramki i dane wymagają RAM.
+Źródło i słownik prymitywów pozostają w FLASH. Dodane słowa, ramki i dane wymagają RAM.
 
 ## Sprawdzone eksperymentalnie
 
@@ -37,8 +37,8 @@ Poniższe próby z wcześniejszych wersji pozostają historyczne; katalog eksper
 ## Przed włączeniem rozszerzeń do biblioteki
 
 - [ ] Wybrać słowa do biblioteki podstawowej. Domyślne TinyForth<> ma po
-      załadowaniu biblioteki 13 wolnych wpisów (i 43 wolne węzły). Wersja linuksowa ma 256
-      wpisów łącznie.
+      załadowaniu biblioteki 50 wolnych wpisów (i 142 wolne węzły). Wersja linuksowa ma 256
+      wpisów w RAM.
 - [ ] Ustalić zakresy pamięci roboczej dla każdej platformy. Eksperyment
       rezerwuje bajty 64000–65535 linuksowej pamięci wirtualnej. Nie używać
       tych adresów bezpośrednio na STM32.

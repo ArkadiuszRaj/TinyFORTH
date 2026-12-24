@@ -31,8 +31,8 @@ static bool stepping() {
     Forth f;
     CHECK(f.status() == Status::Idle && f.step() == Status::Idle);
     CHECK(f.start(": TWICE DUP + ; 3 TWICE 4 +"));
-    CHECK(f.step(0) == Status::Running && f.wordCount() == 37);
-    CHECK(f.step() == Status::Running && f.wordCount() == 38 && f.depth() == 0);
+    CHECK(f.step(0) == Status::Running && f.wordCount() == 0);
+    CHECK(f.step() == Status::Running && f.wordCount() == 1 && f.depth() == 0);
     CHECK(f.step() == Status::Running && f.depth() == 1); // 3
     CHECK(!f.start("999") && !f.eval("999")); // cannot overwrite suspended program
     CHECK(f.step() == Status::Running && f.depth() == 1); // TWICE (enters frame)
@@ -62,7 +62,7 @@ static bool loopsAndScopes() {
     std::ifstream in("TinyForth-core.fth");
     const std::string source{std::istreambuf_iterator<char>(in), {}};
     CHECK(!source.empty() && f.start(source) && drain(f, 1));
-    CHECK(f.wordCount() == 67 && f.nodeCount() == 213);
+    CHECK(f.wordCount() == 30 && f.nodeCount() == 114);
     // Both conditions and loop marks survive yields.
     CHECK(f.start(": BRANCH DUP 0= IF DROP 77 ELSE 2 * THEN ; 0 BRANCH 3 BRANCH"));
     CHECK(drain(f, 1) && top(f, 6) && top(f, 77));
@@ -124,7 +124,7 @@ static bool primitives() {
     CHECK(!f.eval("R") && f.lastError() == Error::DepthLimit && f.error().depth == 3);
     CHECK(f.eval(": F M ;") && !f.eval("F") && f.lastError() == Error::InvalidControlFlow);
     CHECK(f.eval(": OK M B ; OK"));
-    TinyForth<37, 12, 0, 111, 1, 0> tiny;
+    TinyForth<1, 12, 0, 4, 1, 0> tiny;
     CHECK(tiny.eval("9") && top(tiny, 9));
     CHECK(!tiny.eval(": DUP 1 ; DUP") && tiny.lastError() == decltype(tiny)::Error::DepthLimit);
     return true;
@@ -156,9 +156,10 @@ static bool diagnostics() {
     CHECK(f.add("END", [](Forth&, Forth::View& in) { in = {}; return true; }));
     CHECK(f.eval("END UNKNOWN"));
     CHECK(f.eval("9") && f.lastError() == Error::None && top(f, 9));
-    TinyForth<37> full;
+    TinyForth<1> full;
+    CHECK(full.eval(": OLD 1 ;"));
     CHECK(!full.eval(": NEW 1 ;") && full.lastError() == decltype(full)::Error::DictionaryFull);
-    TinyForth<38,12,16,111> nodes;
+    TinyForth<2,12,16,3> nodes;
     CHECK(!nodes.eval(": NEW 1 ;") && nodes.lastError() == decltype(nodes)::Error::NodePoolFull);
     return true;
 }

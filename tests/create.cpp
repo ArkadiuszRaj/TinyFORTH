@@ -58,7 +58,7 @@ int main() {
     using Status = TinyForth<>::Status;
     CHECK(stepped.start(": VALUE CREATE , DOES> @ ; 55 VALUE X X"));
     CHECK(stepped.step(3) == Status::Running); // definition, 55, VALUE
-    CHECK(stepped.step() == Status::Running && stepped.wordCount() == 39);
+    CHECK(stepped.step() == Status::Running && stepped.wordCount() == 2);
     CHECK(stepped.step() == Status::Running && ram[0] == 55 && stepped.depth() == 0);
     CHECK(stepped.step() == Status::Running); // DOES>
     CHECK(stepped.step() == Status::Running && stepped.depth() == 1); // X enters @
@@ -66,7 +66,8 @@ int main() {
     Cell result;
     CHECK(stepped.pop(result) && result == 55 && stepped.depth() == 0);
 
-    TinyForth<37> full;
+    TinyForth<1> full;
+    CHECK(full.eval(": OLD 1 ;"));
     CHECK(!full.eval("CREATE NO"));
     TinyForth<> noWrite;
     CHECK(!noWrite.eval("7 ,") && noWrite.depth() == 1);

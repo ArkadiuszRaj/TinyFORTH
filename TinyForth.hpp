@@ -67,96 +67,8 @@ public:
     TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)
         : output(out), read(rd), write(wr),
           base(dataBegin), here(dataBegin), limit(dataEnd) {
-        // Words that read the input on their own.
-        add(":", [](TinyForth& f, View& in) { return f.colon(in); });
-        add("(", [](TinyForth& f, View& in) { return skipParen(in) || f.fail(Error::SyntaxError); });
-
-        add("CREATE", [](TinyForth& f, View&) { return f.create(); });
-        add("DOES>", [](TinyForth& f, View& in) { return f.does(in); });
-        add("HERE", [](TinyForth& f, View&) { return f.push(f.here); });
-        add("ALLOT", [](TinyForth& f, View&) { return f.allot(); });
-        add(",", [](TinyForth& f, View&) { return f.comma(); });
-
-        // Stack primitives.
-        add("DUP", [](TinyForth& f, View&) {
-            return f.sp ? f.push(f.stack[f.sp - 1]) : f.fail(Error::StackUnderflow);
-        });
-        add("DROP", [](TinyForth& f, View&) {
-            Cell x; return f.pop(x);
-        });
-        add("SWAP", [](TinyForth& f, View&) {
-            if (f.sp < 2) return f.fail(Error::StackUnderflow);
-            const auto x = f.stack[f.sp - 1];
-            f.stack[f.sp - 1] = f.stack[f.sp - 2];
-            f.stack[f.sp - 2] = x;
-            return true;
-        });
-        add("OVER", [](TinyForth& f, View&) {
-            return f.sp >= 2 ? f.push(f.stack[f.sp - 2]) : f.fail(Error::StackUnderflow);
-        });
-
-        add("ROT", [](TinyForth& f, View&) {
-            if (f.sp < 3) return f.fail(Error::StackUnderflow);
-            const auto x = f.stack[f.sp - 3];
-            f.stack[f.sp - 3] = f.stack[f.sp - 2];
-            f.stack[f.sp - 2] = f.stack[f.sp - 1];
-            f.stack[f.sp - 1] = x;
-            return true;
-        });
-        add("DEPTH", [](TinyForth& f, View&) { return f.push(static_cast<Cell>(f.sp)); });
-        add("PICK", [](TinyForth& f, View&) {
-            if (!f.sp) return f.fail(Error::StackUnderflow);
-            const Cell index = f.stack[f.sp - 1];
-            if (index >= f.sp - 1) return f.fail(Error::InvalidIndex);
-            f.stack[f.sp - 1] = f.stack[f.sp - 2 - index];
-            return true;
-        });
-
-        // Arithmetic and logical primitives.
-        add("+", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a + b; }); });
-        add("-", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a - b; }); });
-        add("*", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a * b; }); });
-        add("/", [](TinyForth& f, View&) { return f.divide(); });
-        add("AND", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a & b; }); });
-        add("OR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a | b; }); });
-        add("XOR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a ^ b; }); });
-        add("LSHIFT", [](TinyForth& f, View&) { return f.shift(false); });
-        add("RSHIFT", [](TinyForth& f, View&) { return f.shift(true); });
-        add("INVERT", [](TinyForth& f, View&) {
-            if (!f.sp) return f.fail(Error::StackUnderflow);
-            f.stack[f.sp - 1] = ~f.stack[f.sp - 1]; return true;
-        });
-        add("0=", [](TinyForth& f, View&) {
-            if (!f.sp) return f.fail(Error::StackUnderflow);
-            auto& x = f.stack[f.sp - 1]; x = x == 0 ? ~Cell{0} : 0; return true;
-        });
-        add("0<", [](TinyForth& f, View&) {
-            if (!f.sp) return f.fail(Error::StackUnderflow);
-            auto& x = f.stack[f.sp - 1]; x = x & 0x80000000u ? ~Cell{0} : 0; return true;
-        });
-
-        // Memory words use the chosen platform backend.
-        add("@",  [](TinyForth& f, View&) { return f.memory(false, 4); });
-        add("!",  [](TinyForth& f, View&) { return f.memory(true, 4); });
-        add("C@", [](TinyForth& f, View&) { return f.memory(false, 1); });
-        add("C!", [](TinyForth& f, View&) { return f.memory(true, 1); });
-
-        // Generic source-flow primitives for words in the Forth library.
-        add("MARK",    [](TinyForth& f, View&) { return f.mark(); });
-        add("?BACK",   [](TinyForth& f, View&) { return f.back(); });
-        add("?UNMARK", [](TinyForth& f, View&) { return f.unmark(); });
-        add("?SKIP",   [](TinyForth& f, View& in) { return f.skip(in); });
-
-        // Optional character output.
-        add("EMIT", [](TinyForth& f, View&) {
-            Cell x;
-            if (!f.output) return f.fail(Error::MissingBackend);
-            if (!f.pop(x)) return false;
-            f.output(static_cast<char>(x));
-            return true;
-        });
-        add("WORDS", [](TinyForth& f, View&) { return f.printWords(); });
-        add(".", [](TinyForth& f, View&) { return f.printNumber(); });
+        static_assert(!builtins().back().name.empty() && rom.nodes.back().ch != 0,
+                      "BuiltinWords/BuiltinNodes do not match builtins()");
     }
 
     bool add(View name, Native fn) { return fn && define(name, {fn, {}}); }
@@ -201,8 +113,9 @@ public:
             bool ok;
             if (t.numeric) ok = push(t.value);
             else if (t.overflow) ok = fail(Error::NumberOverflow);
-            else if (t.word) {
-                const Word w = words[t.word];
+            else if (t.word || t.builtin) {
+                // RAM words take precedence over the built-ins.
+                const Word w = t.word ? words[t.word] : Word{rom.code[t.builtin - 1]};
                 if (w.native) {
                     ok = w.native(*this, frame.input);
                     // A parsing native may consume a suffix, not substitute a
@@ -261,8 +174,16 @@ public:
         return true;
     }
 
-    // Public input access for custom parsing words.
-    View nextToken(View& input) const { return scan(input).text; }
+    // Public input access for custom parsing words. Text only, no lookup,
+    // so skipping a branch does not search the dictionaries.
+    View nextToken(View& input) const {
+        skipWhite(input);
+        size_t len = 0;
+        while (len < input.size() && !white(input[len])) ++len;
+        const View text = input.substr(0, len);
+        input.remove_prefix(len);
+        return text;
+    }
 
     bool push(Cell v) {
         if (sp == stack.size()) return fail(Error::StackOverflow);
@@ -275,8 +196,10 @@ public:
         return true;
     }
     size_t depth() const { return sp; }
+    // RAM usage only. Built-in words and their nodes are in FLASH.
     size_t wordCount() const { return usedWords; }
     size_t nodeCount() const { return nextNode; } // Includes the root.
+    static constexpr size_t builtinCount() { return BuiltinWords; }
     static constexpr size_t wordCapacity() { return N; }
     static constexpr size_t nodeCapacity() { return MaxNodes; }
     static constexpr size_t nodeSize() { return sizeof(Node); }
@@ -285,10 +208,10 @@ public:
     static constexpr size_t frameSize() { return sizeof(Frame); }
 
 private:
-    // The built-ins occupy 37 words; 111 nodes (including the root).
-    static_assert(N >= 37 && N <= 65535);
+    // N and MaxNodes describe RAM only; the built-ins live in rom.
+    static_assert(N > 0 && N <= 65535);
     static_assert(MaxName >= 7);
-    static_assert(MaxNodes >= 111 && MaxNodes <= 65536);
+    static_assert(MaxNodes >= 2 && MaxNodes <= 65536);
     static_assert(StackSize > 0 && StackSize <= UINT32_MAX);
     static_assert(MaxDepth < SIZE_MAX);
     // Node index 0 is the root / null link; word index 0 means no word.
@@ -299,12 +222,13 @@ private:
         View body{};
         Cell data = UINT32_MAX; // CREATE addresses are always aligned.
     };
-    struct Node {
-        NodeIndex child = 0, sibling = 0;
-        WordIndex word = 0;
+    template<class Index, class Id> struct TrieNode {
+        Index child = 0, sibling = 0;
+        Id word = 0;
         char ch = 0;
     };
-    struct Token { View text; WordIndex word; bool numeric, overflow; Cell value; };
+    using Node = TrieNode<NodeIndex, WordIndex>;
+    struct Token { View text; WordIndex word; uint8_t builtin; bool numeric, overflow; Cell value; };
     struct Frame {
         View input;
         View source; // Original bounds, also used to restore marks and diagnose.
@@ -312,6 +236,123 @@ private:
         size_t used = 0;
         WordIndex created = 0; // Unconsumed CREATE in this invocation/subcalls.
     };
+
+    // Immutable dictionary of the native words, built by the compiler and
+    // placed in FLASH. Only the code pointer is needed for each word.
+    static constexpr size_t BuiltinWords = 37, BuiltinNodes = 111; // Includes the root.
+    struct Builtin { View name; Native code; };
+    struct Rom {
+        std::array<TrieNode<uint8_t, uint8_t>, BuiltinNodes> nodes{};
+        std::array<Native, BuiltinWords> code{};
+        std::array<uint8_t, 96> first{}; // Root child for ASCII 32..127.
+    };
+    static consteval std::array<Builtin, BuiltinWords> builtins() {
+        return {{
+            // Words that read the input on their own.
+            {":", [](TinyForth& f, View& in) { return f.colon(in); }},
+            {"(", [](TinyForth& f, View& in) { return skipParen(in) || f.fail(Error::SyntaxError); }},
+
+            {"CREATE", [](TinyForth& f, View&) { return f.create(); }},
+            {"DOES>", [](TinyForth& f, View& in) { return f.does(in); }},
+            {"HERE", [](TinyForth& f, View&) { return f.push(f.here); }},
+            {"ALLOT", [](TinyForth& f, View&) { return f.allot(); }},
+            {",", [](TinyForth& f, View&) { return f.comma(); }},
+
+            // Stack primitives.
+            {"DUP", [](TinyForth& f, View&) {
+                return f.sp ? f.push(f.stack[f.sp - 1]) : f.fail(Error::StackUnderflow);
+            }},
+            {"DROP", [](TinyForth& f, View&) {
+                Cell x; return f.pop(x);
+            }},
+            {"SWAP", [](TinyForth& f, View&) {
+                if (f.sp < 2) return f.fail(Error::StackUnderflow);
+                const auto x = f.stack[f.sp - 1];
+                f.stack[f.sp - 1] = f.stack[f.sp - 2];
+                f.stack[f.sp - 2] = x;
+                return true;
+            }},
+            {"OVER", [](TinyForth& f, View&) {
+                return f.sp >= 2 ? f.push(f.stack[f.sp - 2]) : f.fail(Error::StackUnderflow);
+            }},
+
+            {"ROT", [](TinyForth& f, View&) {
+                if (f.sp < 3) return f.fail(Error::StackUnderflow);
+                const auto x = f.stack[f.sp - 3];
+                f.stack[f.sp - 3] = f.stack[f.sp - 2];
+                f.stack[f.sp - 2] = f.stack[f.sp - 1];
+                f.stack[f.sp - 1] = x;
+                return true;
+            }},
+            {"DEPTH", [](TinyForth& f, View&) { return f.push(static_cast<Cell>(f.sp)); }},
+            {"PICK", [](TinyForth& f, View&) {
+                if (!f.sp) return f.fail(Error::StackUnderflow);
+                const Cell index = f.stack[f.sp - 1];
+                if (index >= f.sp - 1) return f.fail(Error::InvalidIndex);
+                f.stack[f.sp - 1] = f.stack[f.sp - 2 - index];
+                return true;
+            }},
+
+            // Arithmetic and logical primitives.
+            {"+", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a + b; }); }},
+            {"-", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a - b; }); }},
+            {"*", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a * b; }); }},
+            {"/", [](TinyForth& f, View&) { return f.divide(); }},
+            {"AND", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a & b; }); }},
+            {"OR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a | b; }); }},
+            {"XOR", [](TinyForth& f, View&) { return f.binary([](Cell a, Cell b) { return a ^ b; }); }},
+            {"LSHIFT", [](TinyForth& f, View&) { return f.shift(false); }},
+            {"RSHIFT", [](TinyForth& f, View&) { return f.shift(true); }},
+            {"INVERT", [](TinyForth& f, View&) {
+                if (!f.sp) return f.fail(Error::StackUnderflow);
+                f.stack[f.sp - 1] = ~f.stack[f.sp - 1]; return true;
+            }},
+            {"0=", [](TinyForth& f, View&) {
+                if (!f.sp) return f.fail(Error::StackUnderflow);
+                auto& x = f.stack[f.sp - 1]; x = x == 0 ? ~Cell{0} : 0; return true;
+            }},
+            {"0<", [](TinyForth& f, View&) {
+                if (!f.sp) return f.fail(Error::StackUnderflow);
+                auto& x = f.stack[f.sp - 1]; x = x & 0x80000000u ? ~Cell{0} : 0; return true;
+            }},
+
+            // Memory words use the chosen platform backend.
+            {"@",  [](TinyForth& f, View&) { return f.memory(false, 4); }},
+            {"!",  [](TinyForth& f, View&) { return f.memory(true, 4); }},
+            {"C@", [](TinyForth& f, View&) { return f.memory(false, 1); }},
+            {"C!", [](TinyForth& f, View&) { return f.memory(true, 1); }},
+
+            // Generic source-flow primitives for words in the Forth library.
+            {"MARK",    [](TinyForth& f, View&) { return f.mark(); }},
+            {"?BACK",   [](TinyForth& f, View&) { return f.back(); }},
+            {"?UNMARK", [](TinyForth& f, View&) { return f.unmark(); }},
+            {"?SKIP",   [](TinyForth& f, View& in) { return f.skip(in); }},
+
+            // Optional character output.
+            {"EMIT", [](TinyForth& f, View&) {
+                Cell x;
+                if (!f.output) return f.fail(Error::MissingBackend);
+                if (!f.pop(x)) return false;
+                f.output(static_cast<char>(x));
+                return true;
+            }},
+            {"WORDS", [](TinyForth& f, View&) { return f.printWords(); }},
+            {".", [](TinyForth& f, View&) { return f.printNumber(); }},
+        }};
+    }
+    static consteval Rom makeRom() {
+        Rom result;
+        size_t next = 1, id = 0;
+        for (const auto& word : builtins()) {
+            result.code[id++] = word.code;
+            const auto node = insert(result.nodes, next, locate(result.nodes, word.name), word.name);
+            result.nodes[node].word = static_cast<uint8_t>(id);
+        }
+        for (size_t i = result.nodes[0].child; i; i = result.nodes[i].sibling)
+            result.first[static_cast<unsigned char>(result.nodes[i].ch) - 32u] = static_cast<uint8_t>(i);
+        return result;
+    }
+    static constexpr Rom rom = makeRom();
 
     std::array<Cell, StackSize> stack{};
     size_t sp = 0;
@@ -369,12 +410,48 @@ private:
     }
 
     static bool white(char c) { return static_cast<unsigned char>(c) <= ' '; }
-    NodeIndex child(NodeIndex node, char ch) const {
-        for (auto i = nodes[node].child; i; i = nodes[i].sibling) {
+    // Trie operations shared by the FLASH and RAM dictionaries.
+    static constexpr bool before(char a, char b) { return std::char_traits<char>::lt(a, b); }
+    template<class Nodes>
+    static size_t child(const Nodes& nodes, size_t node, char ch) {
+        for (size_t i = nodes[node].child; i; i = nodes[i].sibling) {
             if (nodes[i].ch == ch) return i;
-            if (std::char_traits<char>::lt(ch, nodes[i].ch)) break;
+            if (before(ch, nodes[i].ch)) break;
         }
         return 0;
+    }
+    // Longest existing prefix and the insertion point in its sorted siblings.
+    struct Place { size_t node = 0, prev = 0, next = 0, matched = 0; };
+    template<class Nodes>
+    static constexpr Place locate(const Nodes& nodes, View name) {
+        Place p;
+        for (; p.matched < name.size(); ++p.matched) {
+            const char ch = name[p.matched];
+            p.prev = 0;
+            p.next = nodes[p.node].child;
+            while (p.next && before(nodes[p.next].ch, ch)) {
+                p.prev = p.next;
+                p.next = nodes[p.next].sibling;
+            }
+            if (!p.next || nodes[p.next].ch != ch) break;
+            p.node = p.next;
+        }
+        return p;
+    }
+    // Append the missing suffix; the caller has checked the capacity.
+    // Only the first new node has siblings. The rest form a new chain.
+    template<class Nodes>
+    static constexpr size_t insert(Nodes& nodes, size_t& nextNode, Place p, View name) {
+        using Index = decltype(nodes[0].child);
+        for (; p.matched < name.size(); ++p.matched) {
+            const auto i = static_cast<Index>(nextNode++);
+            nodes[i] = {0, static_cast<Index>(p.next), 0, name[p.matched]};
+            if (p.prev) nodes[p.prev].sibling = i;
+            else nodes[p.node].child = i;
+            p.node = i;
+            p.prev = p.next = 0;
+        }
+        return p.node;
     }
 
     WordIndex define(View name, Word word) {
@@ -387,23 +464,11 @@ private:
         // Even an overflowing literal is reserved and cannot name a word.
         if (literal.complete()) return fail(Error::InvalidName);
 
-        // Find the existing prefix and the insertion point in its sorted
-        // sibling list. Do not modify the trie until both pools have room.
-        NodeIndex node = 0, prev = 0, next = 0;
-        size_t matched = 0;
-        for (; matched < name.size(); ++matched) {
-            const char ch = name[matched];
-            prev = 0;
-            next = nodes[node].child;
-            while (next && std::char_traits<char>::lt(nodes[next].ch, ch)) {
-                prev = next;
-                next = nodes[next].sibling;
-            }
-            if (!next || nodes[next].ch != ch) break;
-            node = next;
-        }
-        if (matched == name.size() && nodes[node].word) {
-            const auto id = nodes[node].word;
+        // Do not modify the trie until both pools have room. A built-in is
+        // redefined by a RAM word of the same name, which is found first.
+        const Place place = locate(nodes, name);
+        if (place.matched == name.size() && nodes[place.node].word) {
+            const auto id = nodes[place.node].word;
             // Redefinition invalidates any pending CREATE referring to this slot.
             for (size_t i = 0; i < frameCount; ++i)
                 if (frames[i].created == id) frames[i].created = 0;
@@ -412,17 +477,9 @@ private:
         }
 
         if (usedWords == N) return fail(Error::DictionaryFull);
-        if (name.size() - matched > MaxNodes - nextNode) return fail(Error::NodePoolFull);
+        if (name.size() - place.matched > MaxNodes - nextNode) return fail(Error::NodePoolFull);
 
-        // Only the first new node has siblings. The rest form a new chain.
-        for (; matched < name.size(); ++matched) {
-            const auto i = static_cast<NodeIndex>(nextNode++);
-            nodes[i] = {0, next, 0, name[matched]};
-            if (prev) nodes[prev].sibling = i;
-            else nodes[node].child = i;
-            node = i;
-            prev = next = 0;
-        }
+        const auto node = insert(nodes, nextNode, place, name);
         const auto id = nodes[node].word = static_cast<WordIndex>(++usedWords);
         words[id] = word;
         return id;
@@ -469,25 +526,37 @@ private:
         }
     };
 
-    // Follow the trie and recognize literals in one pass.
+    // Follow both tries and recognize literals in one pass.
     Token scan(View& src) const {
         skipWhite(src);
-        NodeIndex node = 0;
-        bool match = true;
+        size_t node = 0, romNode = 0;
+        bool match = true, romMatch = true;
         Literal literal;
+        // Only a leading digit starts the literal scanner.
+        literal.numeric = !src.empty() && src.front() >= '0' && src.front() <= '9';
         size_t len = 0;
 
         for (; len < src.size() && !white(src[len]); ++len) {
             const char ch = src[len];
             if (match) {
-                node = child(node, ch);
+                node = child(nodes, node, ch);
                 match = node != 0;
             }
-            literal.consume(ch, len);
+            if (romMatch) {
+                // The root has many children, so its level uses a direct table.
+                if (len) romNode = child(rom.nodes, romNode, ch);
+                else {
+                    const size_t i = static_cast<unsigned char>(ch) - size_t{32};
+                    romNode = i < rom.first.size() ? rom.first[i] : 0;
+                }
+                romMatch = romNode != 0;
+            }
+            if (literal.numeric) literal.consume(ch, len);
         }
         const bool numeric = literal.complete();
         const bool overflow = literal.overflow || (literal.negative && literal.value > 0x80000000u);
         Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
+                romMatch ? rom.nodes[romNode].word : uint8_t{0},
                 numeric && !overflow, numeric && overflow,
                 literal.negative ? Cell{0} - literal.value : literal.value};
         src.remove_prefix(len);
@@ -684,19 +753,33 @@ private:
     }
     bool printWords() {
         if (!output) return fail(Error::MissingBackend);
-        std::array<NodeIndex, MaxName> path;
+        // Walk both sorted tries together; a redefined name is printed once.
+        struct Level { size_t flash, ram; };
+        std::array<Level, MaxName + 1> path;
+        std::array<char, MaxName> name;
         size_t depth = 0;
         bool first = true;
-        NodeIndex node = nodes[0].child;
-        while (node) {
-            path[depth++] = node;
-            if (nodes[node].word) {
+        path[0] = {rom.nodes[0].child, nodes[0].child};
+        for (;;) {
+            auto& at = path[depth];
+            if (!at.flash && !at.ram) {
+                if (!depth) break;
+                --depth;
+                continue;
+            }
+            const auto& a = rom.nodes[at.flash];
+            const auto& b = nodes[at.ram];
+            const bool useFlash = at.flash && (!at.ram || !before(b.ch, a.ch));
+            const bool useRam = at.ram && (!at.flash || !before(a.ch, b.ch));
+            name[depth++] = useFlash ? a.ch : b.ch;
+            if ((useFlash && a.word) || (useRam && b.word)) {
                 if (!first) output(' ');
                 first = false;
-                for (size_t i = 0; i < depth; ++i) output(nodes[path[i]].ch);
+                for (size_t i = 0; i < depth; ++i) output(name[i]);
             }
-            node = nodes[node].child;
-            while (!node && depth) node = nodes[path[--depth]].sibling;
+            path[depth] = {useFlash ? a.child : size_t{0}, useRam ? b.child : size_t{0}};
+            if (useFlash) at.flash = a.sibling;
+            if (useRam) at.ram = b.sibling;
         }
         output('\n');
         return true;
