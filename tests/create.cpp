@@ -23,7 +23,30 @@ static bool fetch(Cell addr, Cell& value, size_t bytes) {
     return true;
 }
 
+template<bool SplitTrie>
+static int changeWordKind() {
+    using Forth = TinyForth<80, 12, 16, 256, 64, 8, SplitTrie>;
+    Forth f;
+    Cell value;
+    auto native = [](Forth& vm, typename Forth::View&) { return vm.push(17); };
+    CHECK(f.eval(": MAKER CREATE DOES> 1 + ;"));
+    CHECK(f.add("X", native) && f.eval("X") && f.pop(value) && value == 17);
+    const auto count = f.wordCount();
+    CHECK(f.defineText("X", "") && f.eval("X") && f.depth() == 0);
+    CHECK(f.eval("MAKER X X") && f.pop(value) && value == 1);
+    CHECK(f.add("X", native) && f.eval("X") && f.pop(value) && value == 17);
+    CHECK(f.eval(": X 42 ; X") && f.pop(value) && value == 42);
+    CHECK(f.wordCount() == count && f.depth() == 0);
+
+    // Highest aligned address must remain distinct from both tags.
+    Forth edge(nullptr, nullptr, nullptr, UINT32_MAX - 3, UINT32_MAX);
+    CHECK(edge.eval("CREATE X X") && edge.pop(value) && value == UINT32_MAX - 3);
+    return 0;
+}
+
 int main() {
+    CHECK(changeWordKind<true>() == 0);
+    CHECK(changeWordKind<false>() == 0);
     static constexpr char source[] =
         ": HEADER CREATE , ; "
         ": ADVANCE DUP @ 1 + SWAP ! ; "

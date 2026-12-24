@@ -1,8 +1,41 @@
 # TinyForth
 
-Minimalistyczny interpreter tekstowy Forth w C++23, bez bytecode'u.
-Słownik w postaci drzewa trie, prymitywy natywne w C++, definicje
-słów i struktur sterujących w pliku TinyForth-core.fth.
+TinyForth to interpreter języka Forth dla mikrokontrolerów, napisany
+w C++23 i dostępny w jednym pliku [TinyForth.hpp](TinyForth.hpp).
+Celem projektu jest możliwość zmiany zachowania urządzenia w trakcie pracy
+**bez kompilowania skryptów i bez dynamicznej alokacji pamięci w interpreterze**.
+
+## Założenia projektu
+
+**Elastyczność.** TinyForth wykonuje tekst źródłowy bezpośrednio, również
+z FLASH, bez generowania bytecode'u. Definicję słowa przechowuje jako
+widok na tekst, a przy każdym wykonaniu wyszukuje nazwy w słowniku trie.
+Dzięki temu zmiana jednego słowa wpływa także
+na słowa, które zdefiniowano wcześniej.
+
+```forth
+: LIMIT 100 ;
+: POKAZ LIMIT . ;
+POKAZ
+: LIMIT 200 ;
+POKAZ
+```
+
+Program wypisuje `100 200`. Wystarczyło zmienić `LIMIT`, żeby to samo
+słowo `POKAZ` użyło nowej wartości. Kosztem tej elastyczności jest ponowna
+analiza tekstu przy każdym wywołaniu. Nawet struktury sterujące, takie jak
+`IF` i `WHILE`, są zdefiniowane w [bibliotece Forth](TinyForth-core.fth).
+
+**Pamięć bez sterty.** Rozmiary stosu, tablicy ramek i pul słownika
+ustalasz podczas kompilacji firmware'u. Gdy zabraknie miejsca, interpreter
+zgłasza błąd. Aplikacja odpowiada za bufory źródłowe i pamięć danych.
+Tekst definicji musi pozostać dostępny i niezmieniony przez cały czas
+używania słowa.
+
+**Współpraca z pętlą główną.** Po uruchomieniu skryptu przez `start()`
+możesz wywoływać `step(n)` w kolejnych obiegach pętli, przeplatając
+wykonanie skryptu z obsługą urządzenia. Limit `n` określa liczbę tokenów.
+Czas wykonania zależy od wywołanych słów.
 
 ## Kompilacja na Linuksie
 
@@ -90,44 +123,78 @@ Backend bezpośredniego dostępu do pamięci powinien być stosowany
 wyłącznie z zaufanym kodem i prawidłowymi adresami peryferiów.
 
 Tekst definicji, w tym fragmenty po `DOES>`, może pozostawać w FLASH
-jako `static constexpr char[]`. Słownik 37 prymitywów buduje kompilator
+jako `static constexpr char[]`. Domyślnie słownik 37 prymitywów buduje kompilator
 i również pozostaje on w FLASH. Dodane słowa i dane są zapisywane w RAM.
 Przy `directRead` lub `directWrite` podaj w konstruktorze początek
 i wyłączną granicę wydzielonej pamięci RAM, aby włączyć alokację.
 [Przykład konfiguracji](TinyForth-reference.md#85-backend-pamięci-stm32).
-Pule słów, węzłów i stosów mają niezależne, statyczne rozmiary:
-`TinyForth<N, MaxName, MaxDepth, MaxNodes, StackSize, MaxMarks>`.
-Limity dotyczą tylko RAM, prymitywy ich nie zużywają.
-Domyślne `TinyForth<>` mieści 80 dodanych nazw, 256 węzłów (4 B na węzeł),
-64 komórki stosu i 17 ramek z ośmioma znacznikami każda.
-Po załadowaniu biblioteki zajętych jest 30 wpisów i 114 węzłów.
+
+### Konfiguracja słownika — liczba drzew trie i węzłów
+
+Liczbę drzew i pojemność puli węzłów w RAM wybierasz niezależnie
+podczas kompilacji, za pomocą parametrów szablonu
+`TinyForth<N, MaxName, MaxDepth, MaxNodes, StackSize, MaxMarks, SplitTrie>`.
+
+- **`SplitTrie`** (ostatni parametr) wybiera dwa drzewa (`true`, domyślnie)
+  lub jedno (`false`). Przy dwóch drzewach skaner przeszukuje FLASH i RAM
+  w jednym przejściu. Definicje z RAM mają pierwszeństwo. Przy jednym
+  drzewie konstruktor wpisuje wszystkie prymitywy do RAM.
+- **`MaxNodes`** (czwarty parametr) określa liczbę węzłów w RAM wraz
+  z korzeniem. Domyślnie wynosi 256. Drzewo w FLASH ma stałe 111 węzłów
+  poza tym limitem.
+- **`N`** (pierwszy parametr) ogranicza liczbę słów w RAM, domyślnie do 80.
+  Nazwy o wspólnym początku współdzielą węzły w obrębie jednego drzewa.
+
+```cpp
+using DwaDrzewa   = TinyForth<>;                             // 256 węzłów w RAM
+using JednoDrzewo = TinyForth<80, 12, 16, 256, 64, 8, false>;
+using WiekszaPula = TinyForth<80, 12, 16, 384>;              // dwa drzewa
+using JednoWieksze = TinyForth<80, 12, 16, 384, 64, 8, false>;
+```
+
+| Układ słownika | Minimalne `N` | Minimalne `MaxNodes` | Zajęte słowa / węzły w RAM po wczytaniu `TinyForth-core.fth` |
+|---|---:|---:|---:|
+| Dwa drzewa (FLASH i RAM) | 1 | 2 | 30 / 114 |
+| Jedno drzewo (RAM) | 37 | 111 | 67 / 213 |
+
+Minima wystarczają do utworzenia interpretera. Aby dobrać pulę do programu,
+po wczytaniu definicji sprawdź liczbę wolnych węzłów za pomocą
+`forth.nodeCapacity() - forth.nodeCount()`. Przy `N = 80` zwiększenie
+`MaxNodes` z 256 do 384 poszerza indeksy węzłów z 8 do 16 bitów.
+Na STM32 sama pula rośnie wtedy z 1024 B (256 × 4 B) do 2304 B (384 × 6 B).
+
+Oba warianty działają bez alokacji na stercie. Domyślnie stos danych
+mieści 64 komórki, a każda z 17 ramek ma osiem znaczników.
+
 Szczegóły: [budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
 [rozmiary struktur](TinyForth-reference.md#91-rozmiary-struktur).
 
 ### Rozmiar po linkowaniu: Cortex-M0 i Cortex-M33
 
-Pomiar: Arm GNU GCC 13.2.1, Thumb, `-mfloat-abi=soft`, bez LTO,
+Pomiar: Arm GNU GCC 13.3.1, Thumb, `-mfloat-abi=soft`, bez LTO,
 z `--gc-sections`. Próbka używa domyślnego `TinyForth<>`, pełnego
 `TinyForth-core.fth` i programu `5 QUAD 6 SQUARE` wykonywanego porcjami
 przez `step(1)`. Tekst Forth jest w Flash. Linkowanie używa newlib
 i libgcc, bez libstdc++. Na tej wersji GCC do próbki trzeba było dodać
-słabą atrapę `std::terminate()`; skrypt w repozytorium jej nie zawiera.
+słabą definicję `std::terminate()` wywołującą `__builtin_trap()`.
+Skrypt w repozytorium jej nie zawiera.
 
 | Rdzeń STM32 | Flaga | Flash ELF | Przyrost Flash | Statyczny SRAM ELF | Przyrost SRAM |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Cortex-M0 (STM32F0) | `-Os` | 9116 | 8992 | 3604 | 3600 |
-| Cortex-M0 (STM32F0) | `-O3` | 14328 | 14024 | 3608 | 3604 |
-| Cortex-M33 (STM32H5) | `-Os` | 7568 | 7444 | 3604 | 3600 |
-| Cortex-M33 (STM32H5) | `-O3` | 11780 | 11548 | 3608 | 3604 |
+| Cortex-M0 (STM32F0) | `-Os` | 8684 | 8560 | 3280 | 3276 |
+| Cortex-M0 (STM32F0) | `-O3` | 14292 | 13988 | 3284 | 3280 |
+| Cortex-M33 (STM32H5) | `-Os` | 7220 | 7096 | 3280 | 3276 |
+| Cortex-M33 (STM32H5) | `-O3` | 11756 | 11524 | 3284 | 3280 |
 
-Wersja z prymitywami rejestrowanymi w RAM zajmowała w tych samych
-warunkach 9372, 22860, 7856 i 18644 B Flash przy tym samym SRAM.
-Skaner przeszukuje teraz dwa drzewa, ale pierwszy znak we FLASH znajduje
-przez tablicę. W QEMU (Cortex-M4) prosta pętla wykonuje o 13% (`-Os`)
-lub 11% (`-O3`) mniej instrukcji niż w wersji z jednym drzewem w RAM.
-
-Sam obiekt `TinyForth<>` zajmuje 3600 B we wszystkich wariantach.
+Wpis słownika RAM przechowuje w unii wskaźnik do funkcji natywnej
+lub widok na tekst definicji. Na Cortex-M rozmiar wpisu zmalał z 16 do 12 B.
+Przy 81 wpisach (w tym wpisie zerowym) oszczędność wynosi **324 B SRAM**.
+Sam obiekt `TinyForth<>` zajmuje 3276 B we wszystkich czterech wariantach.
 Dodatkowe 4 B przy `-O3` wynikają z wyrównania sekcji `.bss`.
+
+We wcześniejszym pomiarze sprzed wprowadzenia unii w QEMU (Cortex-M4)
+prosta pętla z dwoma drzewami wykonywała o 13% (`-Os`) lub 11% (`-O3`)
+mniej instrukcji niż w wersji z jednym drzewem w RAM.
 
 Wartości w bajtach. Przyrost jest liczony względem zlinkowanego ELF-a
 z tym samym minimalnym kodem startowym, bez interpretera. Flash zawiera

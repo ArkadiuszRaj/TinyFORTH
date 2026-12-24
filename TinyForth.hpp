@@ -8,7 +8,8 @@
 // Text interpreter. Buffers containing definitions must remain alive
 // and unchanged for the lifetime of those definitions.
 template<size_t N = 80, size_t MaxName = 12, size_t MaxDepth = 16,
-         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8>
+         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8,
+         bool SplitTrie = true>
 class TinyForth {
 public:
     using Cell = uint32_t;
@@ -69,10 +70,18 @@ public:
           base(dataBegin), here(dataBegin), limit(dataEnd) {
         static_assert(!builtins().back().name.empty() && rom.nodes.back().ch != 0,
                       "BuiltinWords/BuiltinNodes do not match builtins()");
+        if constexpr (!SplitTrie) {
+            static constexpr auto primitives = builtins();
+            for (const auto& entry : primitives) {
+                const auto node = insert(nodes, nextNode, locate(nodes, entry.name), entry.name);
+                nodes[node].word = static_cast<WordIndex>(++usedWords);
+                words[usedWords] = Word{entry.code};
+            }
+        }
     }
 
-    bool add(View name, Native fn) { return fn && define(name, {fn, {}}); }
-    bool defineText(View name, View body) { return define(name, {nullptr, body}); }
+    bool add(View name, Native fn) { return fn && define(name, Word{fn}); }
+    bool defineText(View name, View body) { return define(name, Word{body}); }
 
     // Starting a new program preserves the dictionary, data stack and RAM.
     // An unfinished program must be completed or explicitly cancelled first.
@@ -113,10 +122,10 @@ public:
             bool ok;
             if (t.numeric) ok = push(t.value);
             else if (t.overflow) ok = fail(Error::NumberOverflow);
-            else if (t.word || t.builtin) {
+            else if (t.word || (SplitTrie && t.builtin)) {
                 // RAM words take precedence over the built-ins.
-                const Word w = t.word ? words[t.word] : Word{rom.code[t.builtin - 1]};
-                if (w.native) {
+                const Word w = resolve(t);
+                if (w.isNative()) {
                     ok = w.native(*this, frame.input);
                     // A parsing native may consume a suffix, not substitute a
                     // different source. Normalize an empty view to its end.
@@ -130,7 +139,7 @@ public:
                 else if (!w.body.empty() && frameCount == frames.size())
                     ok = fail(Error::DepthLimit);
                 else {
-                    ok = w.data == UINT32_MAX || push(w.data);
+                    ok = !w.hasData() || push(w.data);
                     if (ok && !w.body.empty()) enter(w.body);
                 }
             } else ok = fail(Error::UnknownWord);
@@ -196,7 +205,7 @@ public:
         return true;
     }
     size_t depth() const { return sp; }
-    // RAM usage only. Built-in words and their nodes are in FLASH.
+    // RAM usage only. Includes built-ins in single-trie mode.
     size_t wordCount() const { return usedWords; }
     size_t nodeCount() const { return nextNode; } // Includes the root.
     static constexpr size_t builtinCount() { return BuiltinWords; }
@@ -208,7 +217,7 @@ public:
     static constexpr size_t frameSize() { return sizeof(Frame); }
 
 private:
-    // N and MaxNodes describe RAM only; the built-ins live in rom.
+    // N and MaxNodes describe RAM only.
     static_assert(N > 0 && N <= 65535);
     static_assert(MaxName >= 7);
     static_assert(MaxNodes >= 2 && MaxNodes <= 65536);
@@ -218,9 +227,19 @@ private:
     using NodeIndex = std::conditional_t<(MaxNodes <= 256), uint8_t, uint16_t>;
     using WordIndex = std::conditional_t<(N <= 255), uint8_t, uint16_t>;
     struct Word {
-        Native native = nullptr;
-        View body{};
-        Cell data = UINT32_MAX; // CREATE addresses are always aligned.
+        // CREATE addresses are 4-byte aligned, so neither tag can be an address.
+        static constexpr Cell TextTag = UINT32_MAX, NativeTag = UINT32_MAX - 1;
+        union {
+            Native native;
+            View body;
+        };
+        Cell data;
+
+        constexpr Word() : body{}, data(TextTag) {}
+        constexpr explicit Word(Native fn) : native(fn), data(NativeTag) {}
+        constexpr explicit Word(View text, Cell address = TextTag) : body(text), data(address) {}
+        constexpr bool isNative() const { return data == NativeTag; }
+        constexpr bool hasData() const { return data != TextTag && !isNative(); }
     };
     template<class Index, class Id> struct TrieNode {
         Index child = 0, sibling = 0;
@@ -240,6 +259,8 @@ private:
     // Immutable dictionary of the native words, built by the compiler and
     // placed in FLASH. Only the code pointer is needed for each word.
     static constexpr size_t BuiltinWords = 37, BuiltinNodes = 111; // Includes the root.
+    static_assert(SplitTrie || (N >= BuiltinWords && MaxNodes >= BuiltinNodes),
+                  "The single RAM trie must fit all built-ins");
     struct Builtin { View name; Native code; };
     struct Rom {
         std::array<TrieNode<uint8_t, uint8_t>, BuiltinNodes> nodes{};
@@ -526,7 +547,14 @@ private:
         }
     };
 
-    // Follow both tries and recognize literals in one pass.
+    Word resolve(const Token& t) const {
+        if constexpr (SplitTrie) {
+            if (!t.word) return Word{rom.code[t.builtin - 1]};
+        }
+        return words[t.word];
+    }
+
+    // Follow the configured trie(s) and recognize literals in one pass.
     Token scan(View& src) const {
         skipWhite(src);
         size_t node = 0, romNode = 0;
@@ -542,21 +570,27 @@ private:
                 node = child(nodes, node, ch);
                 match = node != 0;
             }
-            if (romMatch) {
-                // The root has many children, so its level uses a direct table.
-                if (len) romNode = child(rom.nodes, romNode, ch);
-                else {
-                    const size_t i = static_cast<unsigned char>(ch) - size_t{32};
-                    romNode = i < rom.first.size() ? rom.first[i] : 0;
+            if constexpr (SplitTrie) {
+                if (romMatch) {
+                    // The root has many children, so its level uses a direct table.
+                    if (len) romNode = child(rom.nodes, romNode, ch);
+                    else {
+                        const size_t i = static_cast<unsigned char>(ch) - size_t{32};
+                        romNode = i < rom.first.size() ? rom.first[i] : 0;
+                    }
+                    romMatch = romNode != 0;
                 }
-                romMatch = romNode != 0;
             }
             if (literal.numeric) literal.consume(ch, len);
         }
         const bool numeric = literal.complete();
         const bool overflow = literal.overflow || (literal.negative && literal.value > 0x80000000u);
+        uint8_t builtin = 0;
+        if constexpr (SplitTrie) {
+            if (romMatch) builtin = rom.nodes[romNode].word;
+        }
         Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
-                romMatch ? rom.nodes[romNode].word : uint8_t{0},
+                builtin,
                 numeric && !overflow, numeric && overflow,
                 literal.negative ? Cell{0} - literal.value : literal.value};
         src.remove_prefix(len);
@@ -642,7 +676,7 @@ private:
         if (base >= limit || here > limit || padding > limit - here)
             return fail(Error::InvalidAddress);
         const auto name = nextToken(frames[0].input);
-        const auto id = define(name, {nullptr, {}, here + padding});
+        const auto id = define(name, Word{View{}, here + padding});
         if (!id) return false;
         here += padding;
         frames[frameCount - 1].created = id;
@@ -652,7 +686,7 @@ private:
     bool does(View& input) {
         auto& frame = frames[frameCount - 1];
         const auto id = frame.created;
-        if (!caller() || frame.used || !id || words[id].data == UINT32_MAX)
+        if (!caller() || frame.used || !id || !words[id].hasData())
             return fail(Error::InvalidControlFlow);
         // Share the remaining text (possibly in FLASH) with this invocation's word.
         words[id].body = input;
@@ -753,7 +787,28 @@ private:
     }
     bool printWords() {
         if (!output) return fail(Error::MissingBackend);
-        // Walk both sorted tries together; a redefined name is printed once.
+        if constexpr (SplitTrie) return printMergedWords();
+
+        std::array<NodeIndex, MaxName> path;
+        size_t depth = 0;
+        bool first = true;
+        NodeIndex node = nodes[0].child;
+        while (node) {
+            path[depth++] = node;
+            if (nodes[node].word) {
+                if (!first) output(' ');
+                first = false;
+                for (size_t i = 0; i < depth; ++i) output(nodes[path[i]].ch);
+            }
+            node = nodes[node].child;
+            while (!node && depth) node = nodes[path[--depth]].sibling;
+        }
+        output('\n');
+        return true;
+    }
+
+    // Walk both sorted tries together; a redefined name is printed once.
+    bool printMergedWords() {
         struct Level { size_t flash, ram; };
         std::array<Level, MaxName + 1> path;
         std::array<char, MaxName> name;

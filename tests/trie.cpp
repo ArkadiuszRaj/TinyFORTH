@@ -1,5 +1,7 @@
 #include "../TinyForth.hpp"
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <cstring>
 #include <string>
 #include <sys/mman.h>
@@ -16,6 +18,30 @@ static bool top(Forth& f, uint32_t expected) {
 
 static std::string printed;
 static void emit(char ch) { printed += ch; }
+
+static bool singleTrie() {
+    using Minimal = TinyForth<37, 7, 16, 111, 64, 8, false>;
+    Minimal full(emit);
+    CHECK(full.wordCount() == 37 && full.nodeCount() == 111);
+    CHECK(!full.eval(": NEW 0 ;") && full.lastError() == Minimal::Error::DictionaryFull);
+    CHECK(full.eval(": DUP 42 ; DUP") && top(full, 42));
+    CHECK(full.wordCount() == 37 && full.nodeCount() == 111);
+
+    TinyForth<80, 12, 16, 256, 64, 8, false> single(emit);
+    TinyForth<> split(emit);
+    std::ifstream in("TinyForth-core.fth");
+    const std::string core{std::istreambuf_iterator<char>(in), {}};
+    CHECK(!core.empty() && single.eval(core) && split.eval(core));
+    CHECK(single.wordCount() == 67 && single.nodeCount() == 213);
+    const char* program = "10 20 1 PICK . . . 3 COUNTDOWN : DU 1 ; : DUPE 2 ; : DUP 42 ; DUP . WORDS";
+    printed.clear();
+    CHECK(split.eval(program));
+    const auto expected = printed;
+    printed.clear();
+    CHECK(single.eval(program) && printed == expected);
+    printed.clear();
+    return true;
+}
 
 static bool smallPools() {
     using Forth = TinyForth<2, 12, 16, 3>;
@@ -144,6 +170,6 @@ static bool readonlySource() {
 }
 
 int main() {
-    return !(smallPools() && firstCharacter() && nodeBoundary<256>() && nodeBoundary<257>() &&
+    return !(singleTrie() && smallPools() && firstCharacter() && nodeBoundary<256>() && nodeBoundary<257>() &&
              wordBoundary<255>() && wordBoundary<256>() && readonlySource());
 }

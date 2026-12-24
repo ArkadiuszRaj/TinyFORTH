@@ -163,9 +163,12 @@ Przed wykonaniem `+` stos zawiera `5 3`; po wykonaniu `8`; po `.` jest pusty. W 
 
 ```cpp
 struct Word {
-    Native native = nullptr;
-    View body{};
-    Cell data = UINT32_MAX;
+    union {
+        Native native;
+        View body;
+    };
+    Cell data;
+    // Pominięto konstruktory, stałe i metody.
 };
 
 using NodeIndex = std::conditional_t<(MaxNodes <= 256), uint8_t, uint16_t>;
@@ -179,6 +182,13 @@ struct Node {
 };
 ```
 
+Pole `data` określa aktywne pole unii. Dla funkcji natywnej ma wartość
+`UINT32_MAX - 1` i aktywny jest wskaźnik `native`. Dla definicji tekstowej
+ma wartość `UINT32_MAX` i aktywny jest widok `body`. Po `CREATE` pole
+`data` zawiera adres wyrównany do 4 bajtów, więc nie może przyjąć żadnej
+z tych dwóch wartości. Aktywny jest wtedy `body`, początkowo pusty.
+`DOES>` ustawia w nim widok na tekst wykonywany po odłożeniu adresu.
+
 Węzły trie przechowują pojedyncze znaki nazwy. `child` wskazuje pierwszego
 potomka, `sibling` kolejnego potomka na tym samym poziomie, a `word` indeks
 wpisu w tabeli słów. Zero oznacza brak elementu (w przypadku indeksu węzła:
@@ -186,7 +196,7 @@ indeks 0 jest korzeniem). Potomków wyszukuje się liniowo w posortowanej
 bajtowo liście jednokierunkowej, nie w pełnej tablicy alfabetu. Gdy znak
 na liście jest już większy od szukanego, wyszukiwanie można zakończyć.
 
-Słownik składa się z dwóch drzew o tej samej budowie:
+Domyślnie (`SplitTrie = true`) słownik składa się z dwóch drzew o tej samej budowie:
 
 - **FLASH:** 37 prymitywów. Drzewo (111 węzłów) i tablicę wskaźników
   do funkcji tworzy kompilator w funkcji `consteval`; konstruktor niczego
@@ -199,6 +209,10 @@ tablicę `Rom::first` (96 B, ASCII 32–127), a dopiero kolejne znaki szukane s�
 na listach. Skaner literałów działa tylko dla tokenów zaczynających się cyfrą.
 Dodając prymityw w `builtins()`, trzeba zaktualizować `BuiltinWords`
 i `BuiltinNodes`; niezgodność zatrzymuje kompilację.
+
+Przy `SplitTrie = false` konstruktor umieszcza prymitywy we wspólnym
+drzewie w RAM. Skaner i `WORDS` korzystają wtedy wyłącznie z tego drzewa.
+Redefinicja prymitywu zastępuje jego wpis nawet przy pełnym słowniku.
 
 Nazwa jest zapamiętana w węzłach trie. Nie potrzebuje osobnego bufora tekstowego.
 Treść słowa tekstowego nie jest jednak kopiowana.
@@ -244,7 +258,7 @@ Pule węzłów i słów mają niezależne, statyczne rozmiary. Przed dodaniem
 nazwy interpreter znajduje istniejący prefiks oraz sprawdza zapas obu pul.
 Brak miejsca nie pozostawia częściowo utworzonej ścieżki. Redefinicja istniejącej
 nazwy z RAM nie przydziela nowych węzłów ani wpisów i jest możliwa nawet przy
-całkowicie zapełnionych pulach. Pierwsza redefinicja prymitywu, np. `DUP`,
+całkowicie zapełnionych pulach. W wariancie z dwoma drzewami pierwsza redefinicja prymitywu, np. `DUP`,
 tworzy słowo w RAM, więc wymaga wolnego wpisu i węzłów.
 
 ### 3.2. Definicje tekstowe
@@ -308,7 +322,7 @@ w Forth stosu powrotów.
 
 ## 4. Referencja 37 prymitywów
 
-Wszystkie poniższe słowa znajdują się w stałym słowniku we FLASH. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
+Wszystkie poniższe słowa są dostępne w obu wariantach słownika. Do ich użycia nie trzeba ładować pliku core (z wyjątkiem prymitywów sterowania, które są przeznaczone do użycia w definicjach tekstowych operujących na ramce rodzica).
 
 ### 4.1. Definiowanie, pamięć danych i komentarze — 7 słów
 
@@ -382,8 +396,7 @@ obowiązuje najnowsze z nich.
 
 Przy wywołaniu utworzonego wpisu interpreter odkłada adres i interpretuje
 zachowany widok tekstu. Źródło definicji musi pozostać dostępne również
-po zmianie definicji słowa tworzącego. Adres `UINT32_MAX` oznacza brak pola
-danych, ponieważ nigdy nie jest wyrównany do 4 bajtów.
+po zmianie definicji słowa tworzącego. Adres 0 jest poprawnym adresem danych dla backendu z adresowaniem od zera.
 
 Błędy nie cofają skutków wcześniejszych słów. Jeśli po `CREATE` zabraknie
 miejsca na `,`, wpis pozostanie w słowniku. Ujemne `ALLOT` może spowodować
@@ -614,7 +627,7 @@ nie narzuca limitu czasu; dla sterowania przez scheduler należy użyć
 
 ## 6. Referencja biblioteki Forth
 
-Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw (37 z FLASH i 30 z RAM). Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw (37 wbudowanych i 30 z biblioteki). Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
 
 `CELLS` przelicza komórki na bajty, `CELL+` dodaje rozmiar jednej komórki.
 `VARIABLE` rezerwuje komórkę bez inicjalizacji, `CONSTANT` zapisuje wartość
@@ -743,19 +756,22 @@ Konsekwencją jest rosnące zużycie RAM podczas długich sesji. Nawet błędne 
 
 ```cpp
 template<size_t N = 80, size_t MaxName = 12, size_t MaxDepth = 16,
-         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8>
+         size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8,
+         bool SplitTrie = true>
 class TinyForth;
 ```
 
 | Parametr | Domyślnie | Znaczenie |
 |---|---:|---|
-| `N` | 80 | Maksymalna liczba **różnych nazw dodanych w RAM**, bez 37 wbudowanych. |
+| `N` | 80 | Maksymalna liczba **różnych nazw w RAM**, w tym 37 prymitywów przy jednym drzewie. |
 | `MaxName` | 12 | Maksymalna długość nazwy w bajtach. |
 | `MaxDepth` | 16 | Maksymalny poziom zagnieżdżenia wywołań, od 0 w buforze głównym. |
 | `MaxNodes` | 256 | Maksymalna liczba węzłów trie w RAM, łącznie z korzeniem. |
 | `StackSize` | 64 | Liczba 32-bitowych komórek stosu danych. |
 | `MaxMarks` | 8 | Liczba znaczników pętli w każdej ramce. |
+| `SplitTrie` | `true` | Dwa drzewa (FLASH i RAM) lub jedno w RAM (`false`). |
 
+Przy `SplitTrie = false` wymagane są `N >= 37` i `MaxNodes >= 111`.
 Warunki statyczne: `1 <= N <= 65535`, `MaxName >= 7`,
 `2 <= MaxNodes <= 65536`,
 `1 <= StackSize <= UINT32_MAX`, `MaxDepth < SIZE_MAX`.
@@ -797,9 +813,9 @@ using Write = bool (*)(Cell address, Cell value, size_t bytes);
 | `push(Cell v)` | Dodaje komórkę na stos; `false` w razie przepełnienia. |
 | `pop(Cell& v)` | Zdejmuje komórkę; `false` dla pustego stosu. |
 | `depth() const` | Liczba komórek na stosie. |
-| `wordCount() const` | Liczba zajętych wpisów słownika w RAM, bez wbudowanych. |
+| `wordCount() const` | Liczba zajętych wpisów słownika w RAM, w tym prymitywów przy jednym drzewie. |
 | `nodeCount() const` | Liczba zajętych węzłów trie w RAM, wliczając korzeń. |
-| `builtinCount()` | Liczba prymitywów we FLASH (37). |
+| `builtinCount()` | Liczba wbudowanych prymitywów (37) w obu wariantach. |
 | `wordCapacity()` | Statyczna pojemność tabeli słów (`N`). |
 | `nodeCapacity()` | Statyczna pojemność puli węzłów (`MaxNodes`). |
 | `nodeSize()` | Statyczna funkcja zwracająca `sizeof(Node)` w bajtach. |
@@ -968,8 +984,8 @@ W oprogramowaniu wywoływanym przez zewnętrznych klientów należy zastosować 
 |---|---|
 | Stos danych | `StackSize × 4 B` (domyślnie 256 B) |
 | Tabela węzłów trie | `MaxNodes` węzłów w RAM |
-| Tabela słów | `N + 1` wpisów w RAM |
-| Prymitywy (FLASH) | 111 węzłów × 4 B + 37 wskaźników + 96 B tablicy = 688 B na ARM |
+| Tabela słów | `N + 1` wpisów w RAM, domyślnie 81 × 12 B = 972 B na Cortex-M |
+| Prymitywy (FLASH, dwa drzewa) | 111 węzłów × 4 B + 37 wskaźników + 96 B tablicy = 688 B na ARM |
 | Znaczniki pętli | `MaxMarks × sizeof(size_t)` na ramkę |
 | Wywołania | `(MaxDepth + 1) × frameSize()` w obiekcie |
 | Źródło definicji | Pamięć dostarczona przez użytkownika, poza obiektem interpretera |
@@ -995,13 +1011,16 @@ interpretera, i wynika zarówno z węższych indeksów, jak i mniejszej,
 niezależnie dobieranej pojemności. Domyślna konfiguracja nie gwarantuje
 miejsca na 80 dowolnych, niezależnych nazw o długości 12 bajtów.
 
-Stan słownika w RAM dla dostarczonej biblioteki:
+Stan słownika w RAM dla dostarczonej biblioteki przy dwóch drzewach:
 
 | Stan | Zajęte słowa | Zajęte węzły (z korzeniem) |
 |---|---:|---:|
 | Po konstrukcji | 0 | 1 |
 | Po wczytaniu `TinyForth-core.fth` | 30 | 114 |
 | Domyślne pojemności | 80 | 256 |
+
+Przy jednym drzewie konstruktor zajmuje 37 wpisów i 111 węzłów,
+a po wczytaniu biblioteki zajętych jest 67 wpisów i 213 węzłów.
 
 Do większych programów można np. wybrać `TinyForth<96, 12, 16, 384>`
 (pula trie 384 × 6 B = 2304 B). Dla gwarancji pojemności wszystkich nazw
@@ -1013,9 +1032,9 @@ bez ramek na stosie C++. W wersji krokowej obiekt zawiera również
 całą pulę ramek, większą tabelę słów i diagnostykę, dlatego porównanie
 samego `sizeof` nie uwzględnia wcześniejszego zużycia stosu.
 Rozmiary ramki i obiektu można odczytać przez `frameSize()` i `sizeof`.
-Na Linuksie x64 (GCC 14.2) pomiar wersji krokowej daje 112 B na ramkę
-i 5912 B na całą domyślną instancję. Dla typowego 32-bitowego ABI Cortex-M
-ramka ma 56 B (17 ramek = 952 B), a obiekt 3600 B według pomiaru ELF-ów w README.
+Na Linuksie x64 (GCC 16.2) pomiar wersji z unią daje 112 B na ramkę
+i 5264 B na całą domyślną instancję. Dla typowego 32-bitowego ABI Cortex-M
+ramka ma 56 B (17 ramek = 952 B), a obiekt 3276 B według pomiaru ELF-ów w README.
 
 Rzeczywiste rozmiary `sizeof(Word)`, `nodeSize()`,
 `sizeof(TinyForth<>)` i rozmiar ramki zależą od ABI, rozmiaru wskaźników,
