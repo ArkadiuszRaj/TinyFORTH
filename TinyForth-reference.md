@@ -44,6 +44,7 @@ flowchart LR
     project --- core["TinyForth-core.fth<br/>30 słów zdefiniowanych w Forth"]
     project --- main["TinyForth-main.cpp<br/>Obsługa plików, stdin i REPL na Linuksie"]
     project --- example["example.fth<br/>Przykładowy program"]
+    project --- examples["examples/<br/>Struktury, GPIO, alarm, sekwencer"]
     project --- make["Makefile"]
     project --- readme["README.md"]
     project --- reference["TinyForth-reference.md<br/>Niniejsza dokumentacja"]

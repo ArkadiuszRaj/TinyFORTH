@@ -59,6 +59,16 @@ Program z pliku:
 
     ./tinyforth TinyForth-core.fth example.fth
 
+Przykłady zastosowań w katalogu `examples`, każdy uruchamiany osobno
+po bibliotece podstawowej, np. `./tinyforth TinyForth-core.fth examples/alarm.fth`:
+
+| Plik | Co pokazuje |
+| --- | --- |
+| [struct.fth](examples/struct.fth) | Tablica struktur C odwzorowana przez słowa pól |
+| [gpio.fth](examples/gpio.fth) | Rejestry GPIO jako struktura, na symulowanym porcie |
+| [alarm.fth](examples/alarm.fth) | Alarm temperatury: zatrzask, potwierdzenie, histereza |
+| [lights.fth](examples/lights.fth) | Sekwencer sterowany tablicą: sygnalizacja świetlna |
+
 Program ze stdin:
 
     echo '5 QUAD . CR' | ./tinyforth TinyForth-core.fth -

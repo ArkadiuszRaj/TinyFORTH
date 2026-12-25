@@ -1,5 +1,6 @@
 #include "../TinyForth.hpp"
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -205,6 +206,51 @@ static bool literals() {
     return true;
 }
 
+static std::string printed;
+
+// Every example must fit the default pools and a small data area.
+static bool examples() {
+    using Forth = TinyForth<>;
+    using Cell = Forth::Cell;
+    static uint8_t ram[256];
+    const auto load = [](const char* path) {
+        std::ifstream in(path);
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    const std::string core = load("TinyForth-core.fth");
+    struct { const char* path; const char* output; } const all[] = {
+        {"examples/struct.fth", "12 \n101 23 C\n102 55 %\n103 -12 V\n"},
+        {"examples/gpio.fth", "1 \n32 \n0 \n"},
+        {"examples/alarm.fth", "25 0 -\n85 1 !\n60 1 !\n75 2 -\n65 0 -\n-5 0 -\n"},
+        {"examples/lights.fth", "1 1 1 3 4 4 4 2 1 1 \n"},
+    };
+    for (const auto& [path, output] : all) {
+        std::memset(ram, 0xA5, sizeof ram); // RAM is not cleared on a board.
+        printed.clear();
+        Forth f([](char c) { printed += c; },
+                [](Cell a, Cell& v, size_t n) {
+                    if (a > sizeof ram - n) return false;
+                    v = 0;
+                    std::memcpy(&v, ram + a, n);
+                    return true;
+                },
+                [](Cell a, Cell v, size_t n) {
+                    if (a > sizeof ram - n) return false;
+                    std::memcpy(ram + a, &v, n);
+                    return true;
+                }, 0, sizeof ram);
+        const std::string source = load(path);
+        const bool ok = !source.empty() && f.eval(core) && f.eval(source);
+        if (!ok || printed != output || f.depth()) {
+            std::fprintf(stderr, "%s: %s at '%.*s', depth %zu, output:\n%s\n", path,
+                         Forth::errorMessage(f.lastError()), static_cast<int>(f.error().token.size()),
+                         f.error().token.data(), f.depth(), printed.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
-    return !(literals() && stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
+    return !(examples() && literals() && stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
 }
