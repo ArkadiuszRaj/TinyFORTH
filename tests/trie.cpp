@@ -32,7 +32,7 @@ static bool singleTrie() {
     std::ifstream in("TinyForth-core.fth");
     const std::string core{std::istreambuf_iterator<char>(in), {}};
     CHECK(!core.empty() && single.eval(core) && split.eval(core));
-    CHECK(single.wordCount() == 67 && single.nodeCount() == 213);
+    CHECK(single.wordCount() == 70 && single.nodeCount() == 218);
     const char* program = "10 20 1 PICK . . . 3 COUNTDOWN : DU 1 ; : DUPE 2 ; : DUP 42 ; DUP . WORDS";
     printed.clear();
     CHECK(split.eval(program));

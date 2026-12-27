@@ -1,5 +1,6 @@
 #include "../TinyForth.hpp"
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -62,7 +63,18 @@ static bool loopsAndScopes() {
     std::ifstream in("TinyForth-core.fth");
     const std::string source{std::istreambuf_iterator<char>(in), {}};
     CHECK(!source.empty() && f.start(source) && drain(f, 1));
-    CHECK(f.wordCount() == 30 && f.nodeCount() == 114);
+    struct { const char* text; bool less; } const order[] = {
+        {"3 5", true}, {"5 3", false}, {"4 4", false}, {"2- 1", true}, {"1 2-", false}, {"5- 3-", true},
+        {"0x80000000 0x7FFFFFFF", true}, {"0x7FFFFFFF 0x80000000", false},
+        {"0x80000000 1", true}, {"1 0x80000000", false}, {"1- 0", true}, {"0 1-", false},
+    };
+    for (const auto& [text, less] : order) {
+        CHECK(f.eval(text) && f.eval("<") && top(f, less ? UINT32_MAX : 0) && !f.depth());
+        CHECK(f.eval(text) && f.eval("SWAP >") && top(f, less ? UINT32_MAX : 0) && !f.depth());
+    }
+    CHECK(f.eval("7 ?DUP") && top(f, 7) && top(f, 7) && !f.depth());
+    CHECK(f.eval("0 ?DUP") && top(f, 0) && !f.depth());
+    CHECK(f.wordCount() == 33 && f.nodeCount() == 120);
     // Both conditions and loop marks survive yields.
     CHECK(f.start(": BRANCH DUP 0= IF DROP 77 ELSE 2 * THEN ; 0 BRANCH 3 BRANCH"));
     CHECK(drain(f, 1) && top(f, 6) && top(f, 77));
@@ -205,6 +217,87 @@ static bool literals() {
     return true;
 }
 
+static std::string printed;
+static uint8_t ram[256];
+static void emit(char c) { printed += c; }
+static bool fetch(uint32_t a, uint32_t& v, size_t n) {
+    if (a > sizeof ram - n) return false;
+    v = 0;
+    std::memcpy(&v, ram + a, n);
+    return true;
+}
+static bool store(uint32_t a, uint32_t v, size_t n) {
+    if (a > sizeof ram - n) return false;
+    std::memcpy(ram + a, &v, n);
+    return true;
+}
+static std::string load(const char* path) {
+    std::ifstream in(path);
+    return std::string{std::istreambuf_iterator<char>(in), {}};
+}
+
+template<class Forth>
+static bool countedLoops() {
+    using Error = typename Forth::Error;
+    std::memset(ram, 0xA5, sizeof ram);
+    const std::string core = load("TinyForth-core.fth"), loops = load("TinyForth-loop.fth");
+    Forth f(emit, fetch, store, 0, sizeof ram);
+    CHECK(f.eval(core) && !loops.empty() && f.eval(loops) && !f.depth());
+    const auto prints = [&](const char* source, const char* output) {
+        printed.clear();
+        if (f.start(source) && drain(f, 1) && printed == output && !f.depth()
+            && f.eval("LOOPS @") && top(f, 0)) return true;
+        std::fprintf(stderr, "%s: '%s', %s\n", source, printed.c_str(), Forth::errorMessage(f.lastError()));
+        return false;
+    };
+    CHECK(prints("4 0 DO I . LOOP", "0 1 2 3 "));
+    CHECK(prints(": A 3 1 DO I . LOOP ; A A", "1 2 1 2 "));
+    CHECK(prints("2 2- DO I . LOOP", "-2 -1 0 1 "));
+    CHECK(prints(": B 2 0 DO I . 12 10 DO I . LOOP I . LOOP ; B", "0 10 11 0 1 10 11 1 "));
+    CHECK(prints(": SHOW I . ; : C 2 0 DO SHOW LOOP ; C", "0 1 "));
+    CHECK(prints(": D 4 0 DO I 2 < IF I . ELSE 0 . THEN LOOP ; D", "0 1 0 0 "));
+    CHECK(prints(": E 0 IF 3 0 DO I . LOOP ELSE 7 . THEN ; E", "7 "));
+    CHECK(prints(": G 2 0 DO I BEGIN DUP WHILE DUP . DEC REPEAT DROP LOOP ; G", "1 "));
+    // Eight loops fit; the ninth is reported instead of overwriting data.
+    CHECK(f.eval("CREATE GUARD 77 ,"));
+    CHECK(f.eval(": P 1 0 DO 1 0 DO 1 0 DO 1 0 DO LOOP LOOP LOOP LOOP ; "
+                 ": Q 1 0 DO 1 0 DO 1 0 DO 1 0 DO P LOOP LOOP LOOP LOOP ; Q"));
+    CHECK(!f.eval(": R 1 0 DO Q LOOP ; R") && f.lastError() == Error::InvalidAddress);
+    CHECK(f.eval("GUARD @") && top(f, 77));
+    while (f.depth()) CHECK(f.eval("DROP"));
+    CHECK(f.eval("0 LOOPS !") && prints("2 0 DO I . LOOP", "0 1 "));
+    return true;
+}
+
+// Every example must fit the default pools and a small data area.
+static bool examples() {
+    using Forth = TinyForth<>;
+    const std::string core = load("TinyForth-core.fth");
+    const std::string loops = load("TinyForth-loop.fth");
+    struct { const char* path; const char* output; } const all[] = {
+        {"examples/struct.fth", "12 \n101 23 C\n102 55 %\n103 -12 V\n"},
+        {"examples/gpio.fth", "1 \n32 \n0 \n"},
+        {"examples/alarm.fth", "25 0 -\n85 1 !\n60 1 !\n75 2 -\n65 0 -\n-5 0 -\n"},
+        {"examples/lights.fth", "1 1 1 3 4 4 4 2 1 1 \n"},
+        {"examples/loop.fth", "93 47 \n*\n**\n***\n"},
+    };
+    for (const auto& [path, output] : all) {
+        std::memset(ram, 0xA5, sizeof ram); // RAM is not cleared on a board.
+        printed.clear();
+        Forth f(emit, fetch, store, 0, sizeof ram);
+        const std::string source = load(path);
+        const bool ok = !source.empty() && f.eval(core) && f.eval(loops) && f.eval(source);
+        if (!ok || printed != output || f.depth()) {
+            std::fprintf(stderr, "%s: %s at '%.*s', depth %zu, output:\n%s\n", path,
+                         Forth::errorMessage(f.lastError()), static_cast<int>(f.error().token.size()),
+                         f.error().token.data(), f.depth(), printed.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
-    return !(literals() && stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
+    return !(examples() && countedLoops<TinyForth<>>() &&
+             countedLoops<TinyForth<96, 12, 16, 256, 64, 8, false>>() && literals() && stepping() && loopsAndScopes() && definingWords() && primitives() && diagnostics());
 }

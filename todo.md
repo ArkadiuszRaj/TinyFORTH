@@ -1,6 +1,7 @@
 # TinyForth — dalszy rozwój
 
-Interpreter ma 37 prymitywów C++ i 30 słów w bibliotece podstawowej.
+Interpreter ma 37 prymitywów C++, 33 słowa w bibliotece podstawowej
+i 4 w TinyForth-loop.fth.
 Źródło i słownik prymitywów pozostają w FLASH. Dodane słowa, ramki i dane wymagają RAM.
 
 ## Sprawdzone eksperymentalnie
@@ -37,13 +38,14 @@ Poniższe próby z wcześniejszych wersji pozostają historyczne; katalog eksper
 ## Przed włączeniem rozszerzeń do biblioteki
 
 - [ ] Wybrać słowa do biblioteki podstawowej. Domyślne TinyForth<> ma po
-      załadowaniu biblioteki 50 wolnych wpisów (i 142 wolne węzły). Wersja linuksowa ma 256
+      załadowaniu biblioteki 47 wolnych wpisów (i 136 wolnych węzłów). Wersja linuksowa ma 256
       wpisów w RAM.
 - [ ] Ustalić zakresy pamięci roboczej dla każdej platformy. Eksperyment
       rezerwuje bajty 64000–65535 linuksowej pamięci wirtualnej. Nie używać
       tych adresów bezpośrednio na STM32.
 - [ ] Dodać kontrolę indeksów eksperymentalnego ROLL
-      oraz sprawdzić stan stosu pętli po błędzie.
+      oraz automatyczne zerowanie stosu pętli po błędzie (dziś ręcznie: `0 LOOPS !`).
+- [x] `<`, `>` i `?DUP` w bibliotece podstawowej, `DO`, `LOOP` i `I` w TinyForth-loop.fth.
 - [ ] Zmierzyć szczytowe użycie stosu C++ przy najdłuższych operacjach natywnych.
 
 ## Powtarzanie testów

@@ -2,7 +2,7 @@
 
 Bezpośredni interpreter tekstowy Forth w C++23, przeznaczony do pracy na Linuksie oraz do integracji z mikrokontrolerami, w szczególności STM32H5.
 
-Dokument opisuje zaimplementowaną wersję TinyForth: 37 prymitywów C++, 30 słów w bibliotece rozszerzeń, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
+Dokument opisuje zaimplementowaną wersję TinyForth: 37 prymitywów C++, 33 słowa w bibliotece podstawowej, 4 słowa pętli liczonych, tryb wsadowy i REPL. Nie jest to specyfikacja ANS Forth ani deklaracja zgodności z pełnym standardem Forth.
 
 ## Spis treści
 
@@ -36,14 +36,23 @@ Podstawowe elementy:
 | Harmonogram | `start`, `step(n)`, `run` i `cancel` |
 | Pamięć i wyjście | Funkcje dostarczane przez platformę |
 
+**Reguła projektu: struktury sterujące są napisane w Forth.** Rdzeń C++
+daje tylko ogólne operacje na pozycji w tekście (`MARK`, `?BACK`, `?UNMARK`,
+`?SKIP`). `IF`, `WHILE` czy `DO`/`LOOP` powstają z nich w bibliotekach i nie
+przenosimy ich do C++, nawet dla szybkości. Do C++ trafiają działania
+aplikacji: sterowniki, filtry i obliczenia, dodawane przez `add()`.
+Jak zmieścić się w czasie, opisuje [rozdział 9.3](#93-budżet-czasu-na-stm32).
+
 ### 1.1. Organizacja projektu
 
 ```mermaid
 flowchart LR
     project["TinyForth/"] --- header["TinyForth.hpp<br/>Interpreter, słownik i 37 słów natywnych"]
-    project --- core["TinyForth-core.fth<br/>30 słów zdefiniowanych w Forth"]
+    project --- core["TinyForth-core.fth<br/>33 słowa zdefiniowane w Forth"]
+    project --- loop["TinyForth-loop.fth<br/>Pętle liczone DO, LOOP, I"]
     project --- main["TinyForth-main.cpp<br/>Obsługa plików, stdin i REPL na Linuksie"]
     project --- example["example.fth<br/>Przykładowy program"]
+    project --- examples["examples/<br/>Struktury, GPIO, alarm, sekwencer"]
     project --- make["Makefile"]
     project --- readme["README.md"]
     project --- reference["TinyForth-reference.md<br/>Niniejsza dokumentacja"]
@@ -623,11 +632,36 @@ Mechanizm nie jest pełnym analizatorem składni. Nie sprawdza w czasie definiow
 `MaxMarks` (domyślnie osiem) to limit aktywnych pętli w jednej ramce.
 Przy zakończeniu ramki nieusunięte znaczniki powodują błąd. `run()`
 nie narzuca limitu czasu; dla sterowania przez scheduler należy użyć
-`step(n)` i ewentualnie `cancel()`. Nie zaimplementowano jeszcze liczonych pętli `DO/LOOP` ani `LEAVE`, `EXIT` czy `I`.
+`step(n)` i ewentualnie `cancel()`. Nie zaimplementowano jeszcze `LEAVE`, `EXIT`, `+LOOP` ani `J`.
+
+### 5.7. Pętle liczone DO / LOOP
+
+`DO`, `LOOP` i `I` są w osobnym pliku `TinyForth-loop.fth`, wczytywanym po
+bibliotece podstawowej. Potrzebują 68 B zapisywalnej pamięci danych na stos
+pętli `LOOPS` (offset i osiem par granica–indeks).
+
+```forth
+4 0 DO I . LOOP
+( Wynik: 0 1 2 3 )
+```
+
+| Słowo | Efekt na stosie | Działanie |
+|---|---|---|
+| `DO` | `( granica start -- )` | Rozpoczyna pętlę. |
+| `LOOP` | `( -- )` | Zwiększa indeks o 1 i powtarza, aż będzie równy granicy. |
+| `I` | `( -- i )` | Indeks najbardziej wewnętrznej pętli, także w wywołanym słowie. |
+
+- Treść wykona się co najmniej raz. Gdy start jest równy granicy lub większy,
+  pętla obiegnie cały zakres 32 bitów.
+- Mieści się osiem aktywnych pętli łącznie we wszystkich ramkach. Dziewiąta
+  kończy program błędem `InvalidAddress`, bez nadpisywania danych.
+- Po błędzie lub `cancel()` wewnątrz pętli wykonaj `0 LOOPS !`.
+- Obieg pustej pętli to w QEMU (Cortex-M4, `-Os`) ok. 12 300 instrukcji,
+  czyli cztery razy więcej niż `BEGIN DEC DUP 0= UNTIL`.
 
 ## 6. Referencja biblioteki Forth
 
-Plik `TinyForth-core.fth` rozszerza słownik o 30 słów. Po wczytaniu do świeżej instancji dostępne są łącznie 67 nazw (37 wbudowanych i 30 z biblioteki). Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
+Plik `TinyForth-core.fth` rozszerza słownik o 33 słowa. Po wczytaniu do świeżej instancji dostępnych jest łącznie 70 nazw (37 wbudowanych i 33 z biblioteki). Biblioteka nie wykonuje samoczynnie programu demonstracyjnego.
 
 `CELLS` przelicza komórki na bajty, `CELL+` dodaje rozmiar jednej komórki.
 `VARIABLE` rezerwuje komórkę bez inicjalizacji, `CONSTANT` zapisuje wartość
@@ -656,6 +690,9 @@ i odczytuje ją przy każdym wywołaniu utworzonego słowa.
 | `SQUARE` | `( a -- a² )` | `DUP *` |
 | `QUAD` | `( a -- a⁴ )` | `SQUARE SQUARE` |
 | `ABS` | `( a -- abs )` | `DUP 0< IF NEGATE THEN` |
+| `?DUP` | `( a -- a a )` lub `( 0 -- 0 )` | Kopiuje tylko wartość niezerową |
+| `<` | `( a b -- flag )` | Porównanie ze znakiem, poprawne w całym zakresie 32 bitów |
+| `>` | `( a b -- flag )` | `SWAP <` |
 
 Przykłady: `17 5 MOD .` → 2, `7 NEGATE ABS .` → 7. Na granicy signed 32 bitów wynik `NEGATE` i `ABS` dla INT32_MIN pozostaje równy temu samemu bitowemu wzorcowi; dodatnia wartość 2147483648 nie mieści się w signed 32 bit.
 
@@ -1016,11 +1053,11 @@ Stan słownika w RAM dla dostarczonej biblioteki przy dwóch drzewach:
 | Stan | Zajęte słowa | Zajęte węzły (z korzeniem) |
 |---|---:|---:|
 | Po konstrukcji | 0 | 1 |
-| Po wczytaniu `TinyForth-core.fth` | 30 | 114 |
+| Po wczytaniu `TinyForth-core.fth` | 33 | 120 |
 | Domyślne pojemności | 80 | 256 |
 
 Przy jednym drzewie konstruktor zajmuje 37 wpisów i 111 węzłów,
-a po wczytaniu biblioteki zajętych jest 67 wpisów i 213 węzłów.
+a po wczytaniu biblioteki zajętych jest 70 wpisów i 218 węzłów.
 
 Do większych programów można np. wybrać `TinyForth<96, 12, 16, 384>`
 (pula trie 384 × 6 B = 2304 B). Dla gwarancji pojemności wszystkich nazw
@@ -1056,6 +1093,121 @@ dla `CREATE` ani pamięcią zajmowaną przez tekst źródłowy.
 - REPL obsługuje kompletne definicje w pojedynczej linii, bez buforowania niedokończonych bloków tekstu.
 
 Testy przeprowadzono na Linuksie. Nie przeprowadzono testów sprzętowych na STM32H5 ani pomiarów czasu wykonania i szczytowego użycia stosu na mikrokontrolerze.
+
+### 9.3. Budżet czasu na STM32
+
+Interpreter czyta tekst przy każdym wykonaniu, więc czas zależy od długości
+tekstu, a nie tylko od liczby działań. Tu są typowe pułapki i sposoby na nie.
+
+#### Ile to kosztuje
+
+Instrukcje policzono w QEMU dla kodu `-Os` (GCC 13.2) z biblioteką podstawową
+i pętlami. **Czasy to szacunki, nie pomiary na płytce.** Przyjęto 2 cykle
+na instrukcję dla STM32G071 przy 60 MHz (33 ns) i 1,5 cyklu dla STM32H503
+przy 250 MHz (6 ns), z włączoną pamięcią podręczną instrukcji.
+
+| Fragment | G071: instrukcje | G071: czas | H503: instrukcje | H503: czas |
+|---|---:|---:|---:|---:|
+| Średnio jeden token | 640 | 21 µs | 450 | 2,7 µs |
+| `1 2 - 0< DROP` | 2 240 | 75 µs | 1 550 | 9 µs |
+| `1 2 = DROP` | 3 180 | 106 µs | 2 160 | 13 µs |
+| `1 2 < DROP` | 11 080 | 370 µs | 7 440 | 45 µs |
+| `1 IF THEN` | 3 520 | 117 µs | 2 550 | 15 µs |
+| Komentarz, 40 znaków | 530 | 18 µs | 400 | 2,4 µs |
+| Obieg `BEGIN DEC DUP 0= UNTIL` | 4 580 | 150 µs | 3 110 | 19 µs |
+| Obieg pustej pętli `DO LOOP` | 18 050 | 600 µs | 12 220 | 73 µs |
+| **Pominięcie gałęzi 1800 B, jeden krok** | **230 500** | **7,7 ms** | **120 000** | **0,7 ms** |
+
+Jeśli skrypt ma dostać 20% czasu przy okresie 1 ms, to na G071 zmieści się
+w tym ok. 9 tokenów, a na H503 ok. 75. Kod o krótszym okresie niż kilka
+milisekund na G071 powinien więc być w C++.
+
+#### Pułapka 1: `step(n)` liczy tokeny, nie czas
+
+Jeden krok może trwać bardzo różnie. Najdłuższe są:
+
+- `IF`, `ELSE` lub `WHILE`, które pomija długą gałąź: cały jej tekst w jednym kroku;
+- `:` z długą definicją: szuka `;` w jednym kroku;
+- `EMIT`, `.` i `WORDS`, gdy funkcja wyjścia czeka na UART. Przy 115200 b/s
+  to 87 µs na znak;
+- własne słowa natywne.
+
+Zamiast stałego `n` licz czas i zapisuj najdłuższy krok:
+
+```cpp
+static uint32_t worst; // najdłuższy krok w cyklach, do odczytu w debuggerze
+
+// Wywołuj z pętli głównej. Może przekroczyć budżet najwyżej o jeden krok.
+void forthSlice(Forth& forth, uint32_t budget) {
+    const uint32_t start = cycles();
+    while (forth.status() == Forth::Status::Running && cycles() - start < budget) {
+        const uint32_t before = cycles();
+        forth.step(1);
+        const uint32_t spent = cycles() - before;
+        if (spent > worst) worst = spent;
+    }
+}
+```
+
+`cycles()` musi zwracać wolnobieżny licznik 32-bitowy:
+
+- **STM32H503 (Cortex-M33):** `DWT->CYCCNT`, po ustawieniu `TRCENA`
+  w `CoreDebug->DEMCR` i `CYCCNTENA` w `DWT->CTRL`.
+- **STM32G071 (Cortex-M0+):** nie ma `CYCCNT`. Użyj 32-bitowego `TIM2`
+  bez preskalera, z `ARR = 0xFFFFFFFF`.
+
+Przerwania zawyżają `worst`. Do porównania wariantów skryptu mierz bez nich.
+
+#### Pułapka 2: długie gałęzie
+
+Pomijanie czyta tekst aż do `ELSE` lub `THEN`. Przenieś treść do osobnego
+słowa, a do pominięcia zostanie jeden token:
+
+```forth
+( źle: przy zimnym czujniku skaner czyta całą gałąź )
+: TICK HOT? IF ... dwadzieścia linii ... THEN ;
+
+( dobrze )
+: COOL-DOWN ... dwadzieścia linii ... ;
+: TICK HOT? IF COOL-DOWN THEN ;
+```
+
+To najskuteczniejsza zmiana: krok skraca się z milisekund do mikrosekund.
+
+#### Pułapka 3: tekst w pętlach
+
+- **Komentarze kosztują przy każdym obiegu.** Trzymaj je nad definicją,
+  a nie w ciele pętli.
+- **Słowa z biblioteki się rozwijają.** W gorącej pętli `1 +` jest tańsze niż
+  `1+`, a `- 0<` ponad cztery razy tańsze niż `<`. Skrót `- 0<` jest poprawny
+  tylko wtedy, gdy różnica mieści się w 32 bitach ze znakiem, np. dla ADC.
+- **`DO`/`LOOP` jest cztery razy droższe** od `BEGIN DEC DUP 0= UNTIL`.
+  Używaj go tam, gdzie potrzebujesz `I`, a obiegów jest mało.
+- **Obliczenia wynoś przed pętlę**, bo nic ich nie zoptymalizuje.
+- **Pętlę po próbkach zamień na słowo natywne**, np. `AVG ( addr n -- x )`.
+  Forth decyduje, co zrobić, a C++ liczy.
+
+#### Pułapka 4: ustawienia układu i kompilatora
+
+- **Kompiluj plik z interpreterem z `-O3`**, jeśli masz ok. 5 KB Flash
+  zapasu. Zwykły kod ma o 12–16% mniej instrukcji, a pomijanie gałęzi
+  3–5 razy mniej: 41 800 na G071 i 41 000 na H503 zamiast wartości z tabeli.
+- **Włącz pamięć podręczną Flash.** Na H503 uruchom `ICACHE`: przy 250 MHz
+  Flash wymaga wielu cykli oczekiwania. Na G071 włącz `ICEN` i `PRFTEN`
+  w `FLASH->ACR`. Bez tego czasy z tabeli będą wyraźnie dłuższe.
+
+#### Podział pracy
+
+| Zadanie | Gdzie |
+|---|---|
+| Przerwania, regulator prądu, PWM, DSP | C++ |
+| Odczyt ADC, filtr, debouncing | C++, wynik jako słowo |
+| Zabezpieczenia wymagające gwarantowanej reakcji | C++ lub sprzęt |
+| Progi, stany, sekwencje, alarm co 10–100 ms | Forth |
+| Wczytanie bibliotek i definicji | przy starcie, przed pętlą główną |
+
+Nie uruchamiaj skryptu w przerwaniu. Przerwanie niech ustawi flagę lub zapisze
+próbkę, a skrypt odczyta ją w pętli głównej.
 
 ## 10. Przykłady i testowanie
 

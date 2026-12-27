@@ -32,6 +32,12 @@
 : WHILE  0= DUP ?UNMARK ?SKIP BEGIN - REPEAT UNTIL AGAIN | ;
 : REPEAT 1 ?BACK ;
 
+: ?DUP   DUP IF DUP THEN ;
+
+( Signed. Operands of different signs are not subtracted: no overflow. )
+: <      2DUP XOR 0< IF DROP 0< ELSE - 0< THEN ;
+: >      SWAP < ;
+
 : SQUARE DUP * ;
 : QUAD   SQUARE SQUARE ;
 

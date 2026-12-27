@@ -59,6 +59,24 @@ Program z pliku:
 
     ./tinyforth TinyForth-core.fth example.fth
 
+Przykłady zastosowań w katalogu `examples`, każdy uruchamiany osobno
+po bibliotece podstawowej, np. `./tinyforth TinyForth-core.fth examples/alarm.fth`:
+
+| Plik | Co pokazuje |
+| --- | --- |
+| [struct.fth](examples/struct.fth) | Tablica struktur C odwzorowana przez słowa pól |
+| [gpio.fth](examples/gpio.fth) | Rejestry GPIO jako struktura, na symulowanym porcie |
+| [alarm.fth](examples/alarm.fth) | Alarm temperatury: zatrzask, potwierdzenie, histereza |
+| [lights.fth](examples/lights.fth) | Sekwencer sterowany tablicą: sygnalizacja świetlna |
+| [loop.fth](examples/loop.fth) | Suma i maksimum tablicy, pętle zagnieżdżone |
+
+`loop.fth` wymaga też pętli liczonych `DO`, `LOOP` i `I` z osobnego pliku:
+
+    ./tinyforth TinyForth-core.fth TinyForth-loop.fth examples/loop.fth
+
+Plik jest osobny, bo stos pętli zajmuje 68 B pamięci danych, a biblioteka
+podstawowa działa również bez niej.
+
 Program ze stdin:
 
     echo '5 QUAD . CR' | ./tinyforth TinyForth-core.fth -
@@ -154,8 +172,8 @@ using JednoWieksze = TinyForth<80, 12, 16, 384, 64, 8, false>;
 
 | Układ słownika | Minimalne `N` | Minimalne `MaxNodes` | Zajęte słowa / węzły w RAM po wczytaniu `TinyForth-core.fth` |
 |---|---:|---:|---:|
-| Dwa drzewa (FLASH i RAM) | 1 | 2 | 30 / 114 |
-| Jedno drzewo (RAM) | 37 | 111 | 67 / 213 |
+| Dwa drzewa (FLASH i RAM) | 1 | 2 | 33 / 120 |
+| Jedno drzewo (RAM) | 37 | 111 | 70 / 218 |
 
 Minima wystarczają do utworzenia interpretera. Aby dobrać pulę do programu,
 po wczytaniu definicji sprawdź liczbę wolnych węzłów za pomocą
@@ -185,6 +203,9 @@ Skrypt w repozytorium jej nie zawiera.
 | Cortex-M0 (STM32F0) | `-O3` | 14292 | 13988 | 3284 | 3280 |
 | Cortex-M33 (STM32H5) | `-Os` | 7220 | 7096 | 3280 | 3276 |
 | Cortex-M33 (STM32H5) | `-O3` | 11756 | 11524 | 3284 | 3280 |
+
+Tabela pochodzi sprzed dodania `<`, `>` i `?DUP` do biblioteki. W porównaniu
+na GCC 13.2.1 ich tekst zwiększył Flash o 168–172 B, a SRAM się nie zmienił.
 
 Wpis słownika RAM przechowuje w unii wskaźnik do funkcji natywnej
 lub widok na tekst definicji. Na Cortex-M rozmiar wpisu zmalał z 16 do 12 B.
@@ -241,3 +262,6 @@ zajmuje jeden krok, ale może przetwarzać wiele znaków; nie jest to
 gwarancja czasu wykonania. Natywne `ROT`, `DEPTH`, `PICK`, `LSHIFT`
 i `RSHIFT` wykonują operacje bezpośrednio na komórkach.
 [Opis API](TinyForth-reference.md#82-metody-publiczne).
+
+Jak uniknąć problemów z czasem na STM32G071 i STM32H503:
+[budżet czasu](TinyForth-reference.md#93-budżet-czasu-na-stm32).
