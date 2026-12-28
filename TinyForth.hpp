@@ -1,12 +1,15 @@
 #pragma once
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
+#include <string_view> // Header-only view; also part of SEL's own interface.
 #include <type_traits>
+
+#include "safe_array.hpp" // SafeEmbeddedLibrary/include
 
 // Text interpreter. Buffers containing definitions must remain alive
 // and unchanged for the lifetime of those definitions.
+// Needs only SafeEmbeddedLibrary: fixed-size containers, no heap, and nothing
+// from newlib or libstdc++ (memchr, memcmp, strlen and friends come from SEL).
 template<size_t N = 80, size_t MaxName = 12, size_t MaxDepth = 16,
          size_t MaxNodes = 256, size_t StackSize = 64, size_t MaxMarks = 8,
          bool SplitTrie = true>
@@ -68,7 +71,8 @@ public:
     TinyForth(Emit out, Read rd, Write wr, Cell dataBegin, Cell dataEnd)
         : output(out), read(rd), write(wr),
           base(dataBegin), here(dataBegin), limit(dataEnd) {
-        static_assert(!builtins().back().name.empty() && rom.nodes.back().ch != 0,
+        static_assert(!builtins()[BuiltinWords - 1].name.empty() &&
+                          rom.nodes[BuiltinNodes - 1].ch != 0,
                       "BuiltinWords/BuiltinNodes do not match builtins()");
         if constexpr (!SplitTrie) {
             static constexpr auto primitives = builtins();
@@ -130,7 +134,7 @@ public:
                     // A parsing native may consume a suffix, not substitute a
                     // different source. Normalize an empty view to its end.
                     if (ok && frame.input.empty())
-                        frame.input = frame.source.substr(frame.source.size());
+                        frame.input = part(frame.source, frame.source.size(), 0);
                     else if (ok && (frame.input.size() > frame.source.size() ||
                              frame.input.data() != frame.source.data() +
                                                    (frame.source.size() - frame.input.size())))
@@ -189,7 +193,7 @@ public:
         skipWhite(input);
         size_t len = 0;
         while (len < input.size() && !white(input[len])) ++len;
-        const View text = input.substr(0, len);
+        const View text = part(input, 0, len);
         input.remove_prefix(len);
         return text;
     }
@@ -217,6 +221,12 @@ public:
     static constexpr size_t frameSize() { return sizeof(Frame); }
 
 private:
+    template<class T, size_t Size> using Array = SafeEmbeddedLibrary::Array<T, Size>;
+    // A part of a view. Unlike substr(), it has no out-of-range runtime path.
+    static constexpr View part(View text, size_t from, size_t length) {
+        return View{text.data() + from, length};
+    }
+
     // N and MaxNodes describe RAM only.
     static_assert(N > 0 && N <= 65535);
     static_assert(MaxName >= 7);
@@ -251,7 +261,8 @@ private:
     struct Frame {
         View input;
         View source; // Original bounds, also used to restore marks and diagnose.
-        std::array<size_t, MaxMarks> marks{}; // Remaining bytes; end is invariant.
+        // SEL::Array has no empty form, so MaxMarks == 0 keeps one unused slot.
+        Array<size_t, MaxMarks ? MaxMarks : 1> marks{}; // Remaining bytes; end is invariant.
         size_t used = 0;
         WordIndex created = 0; // Unconsumed CREATE in this invocation/subcalls.
     };
@@ -263,11 +274,11 @@ private:
                   "The single RAM trie must fit all built-ins");
     struct Builtin { View name; Native code; };
     struct Rom {
-        std::array<TrieNode<uint8_t, uint8_t>, BuiltinNodes> nodes{};
-        std::array<Native, BuiltinWords> code{};
-        std::array<uint8_t, 96> first{}; // Root child for ASCII 32..127.
+        Array<TrieNode<uint8_t, uint8_t>, BuiltinNodes> nodes{};
+        Array<Native, BuiltinWords> code{};
+        Array<uint8_t, 96> first{}; // Root child for ASCII 32..127.
     };
-    static consteval std::array<Builtin, BuiltinWords> builtins() {
+    static consteval Array<Builtin, BuiltinWords> builtins() {
         return {{
             // Words that read the input on their own.
             {":", [](TinyForth& f, View& in) { return f.colon(in); }},
@@ -375,16 +386,16 @@ private:
     }
     static constexpr Rom rom = makeRom();
 
-    std::array<Cell, StackSize> stack{};
+    Array<Cell, StackSize> stack{};
     size_t sp = 0;
-    std::array<Node, MaxNodes> nodes{};
-    std::array<Word, N + 1> words{};
+    Array<Node, MaxNodes> nodes{};
+    Array<Word, N + 1> words{};
     size_t nextNode = 1, usedWords = 0; // Counters can reach capacity, not just the last index.
     Emit output;
     Read read;
     Write write;
     Cell base, here, limit; // Backend addresses, limit is exclusive.
-    std::array<Frame, MaxDepth + 1> frames{};
+    Array<Frame, MaxDepth + 1> frames{};
     size_t frameCount = 0;
     Status state = Status::Idle;
     bool executing = false;
@@ -589,7 +600,7 @@ private:
         if constexpr (SplitTrie) {
             if (romMatch) builtin = rom.nodes[romNode].word;
         }
-        Token t{src.substr(0, len), match ? nodes[node].word : WordIndex{0},
+        Token t{part(src, 0, len), match ? nodes[node].word : WordIndex{0},
                 builtin,
                 numeric && !overflow, numeric && overflow,
                 literal.negative ? Cell{0} - literal.value : literal.value};
@@ -602,7 +613,7 @@ private:
     bool mark() {
         auto* p = caller();
         if (!p) return fail(Error::InvalidControlFlow);
-        if (p->used == p->marks.size()) return fail(Error::MarkOverflow);
+        if (p->used == MaxMarks) return fail(Error::MarkOverflow);
         p->marks[p->used++] = p->input.size();
         return true;
     }
@@ -612,7 +623,6 @@ private:
         if (!sp) return fail(Error::StackUnderflow);
         if (stack[--sp]) {
             const size_t remaining = p->marks[p->used - 1];
-            // Avoid string_view::substr's out-of-range C++ runtime path.
             if (remaining > p->source.size())
                 return fail(Error::InvalidControlFlow);
             p->input = p->source;
@@ -635,7 +645,7 @@ private:
     bool skip(View& spec) {
         const auto opener = nextToken(spec);
         const auto middle = nextToken(spec);
-        std::array<View, 4> closers{};
+        Array<View, 4> closers{};
         size_t count = 0;
         if (opener.empty() || middle.empty()) return fail(Error::SyntaxError);
         for (;;) {
@@ -724,7 +734,7 @@ private:
             if (t.empty() || t == ":") return fail(Error::SyntaxError); // no nested definitions
             if (t == ";") {
                 const auto n = static_cast<size_t>(t.data() - body.data());
-                return defineText(name, body.substr(0, n));
+                return defineText(name, part(body, 0, n));
             }
             // Ignore terminators in comments; comments remain in the body.
             if (t == "(" && !skipParen(input)) return fail(Error::SyntaxError);
@@ -789,7 +799,7 @@ private:
         if (!output) return fail(Error::MissingBackend);
         if constexpr (SplitTrie) return printMergedWords();
 
-        std::array<NodeIndex, MaxName> path;
+        Array<NodeIndex, MaxName> path;
         size_t depth = 0;
         bool first = true;
         NodeIndex node = nodes[0].child;
@@ -810,8 +820,8 @@ private:
     // Walk both sorted tries together; a redefined name is printed once.
     bool printMergedWords() {
         struct Level { size_t flash, ram; };
-        std::array<Level, MaxName + 1> path;
-        std::array<char, MaxName> name;
+        Array<Level, MaxName + 1> path;
+        Array<char, MaxName> name;
         size_t depth = 0;
         bool first = true;
         path[0] = {rom.nodes[0].child, nodes[0].child};

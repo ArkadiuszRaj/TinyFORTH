@@ -1,6 +1,9 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -Wall -Wextra -Wpedantic
 CPPFLAGS ?=
+# SafeEmbeddedLibrary is required; by default it sits next to this repository.
+SEL_DIR ?= ../SafeEmbeddedLibrary
+SEL_INC := -I$(SEL_DIR)/include
 LDFLAGS ?=
 LDLIBS ?=
 
@@ -8,16 +11,16 @@ LDLIBS ?=
 all: tinyforth
 
 tinyforth: TinyForth-main.cpp TinyForth.hpp
-	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) TinyForth-main.cpp -o $@ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) -std=c++23 $(SEL_INC) $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) TinyForth-main.cpp -o $@ $(LDLIBS)
 
 tests/create: tests/create.cpp TinyForth.hpp
-	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) -std=c++23 $(SEL_INC) $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 tests/trie: tests/trie.cpp TinyForth.hpp
-	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) -std=c++23 $(SEL_INC) $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 tests/execution: tests/execution.cpp TinyForth.hpp
-	$(CXX) $(CPPFLAGS) -std=c++23 $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
+	$(CXX) $(CPPFLAGS) -std=c++23 $(SEL_INC) $(CXXFLAGS) -fno-exceptions -fno-rtti $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 test: tinyforth tests/create tests/trie tests/execution
 	@./tests/create

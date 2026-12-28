@@ -37,9 +37,19 @@ możesz wywoływać `step(n)` w kolejnych obiegach pętli, przeplatając
 wykonanie skryptu z obsługą urządzenia. Limit `n` określa liczbę tokenów.
 Czas wykonania zależy od wywołanych słów.
 
+## Zależności
+
+Jedyną biblioteką jest SafeEmbeddedLibrary (SEL): kontenery o stałym
+rozmiarze z `include/safe_array.hpp`, a na mikrokontrolerze także `memcpy`,
+`memchr`, `memcmp`, `memset` i `strlen`. Firmware linkuje się z `-nostdlib`,
+bez newlib i libstdc++; z kompilatora potrzebne jest tylko `libgcc`
+(dzielenie). Nagłówek `<string_view>` jest używany, bo nie generuje
+odwołań do biblioteki, a sam SEL też z niego korzysta.
+
 ## Kompilacja na Linuksie
 
-Wymaga kompilatora C++23 (testowano GCC 14) i GNU Make:
+Wymaga kompilatora C++23 (testowano GCC 13 i 14), GNU Make i SEL
+w katalogu `../SafeEmbeddedLibrary` (inny: `make SEL_DIR=...`):
 
     make clean
     make
@@ -189,20 +199,18 @@ Szczegóły: [budowa trie](TinyForth-reference.md#31-wpisy-słownika-i-trie),
 
 ### Rozmiar po linkowaniu: Cortex-M0 i Cortex-M33
 
-Pomiar: Arm GNU GCC 13.3.1, Thumb, `-mfloat-abi=soft`, bez LTO,
+Pomiar: Arm GNU GCC 13.2.1, Thumb, `-mfloat-abi=soft`, bez LTO,
 z `--gc-sections`. Próbka używa domyślnego `TinyForth<>`, pełnego
 `TinyForth-core.fth` i programu `5 QUAD 6 SQUARE` wykonywanego porcjami
-przez `step(1)`. Tekst Forth jest w Flash. Linkowanie używa newlib
-i libgcc, bez libstdc++. Na tej wersji GCC do próbki trzeba było dodać
-słabą definicję `std::terminate()` wywołującą `__builtin_trap()`.
-Skrypt w repozytorium jej nie zawiera.
+przez `step(1)`. Tekst Forth jest w Flash. Linkowanie używa tylko funkcji
+z SEL i `libgcc`.
 
 | Rdzeń STM32 | Flaga | Flash ELF | Przyrost Flash | Statyczny SRAM ELF | Przyrost SRAM |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Cortex-M0 (STM32F0) | `-Os` | 8684 | 8560 | 3280 | 3276 |
-| Cortex-M0 (STM32F0) | `-O3` | 14292 | 13988 | 3284 | 3280 |
-| Cortex-M33 (STM32H5) | `-Os` | 7220 | 7096 | 3280 | 3276 |
-| Cortex-M33 (STM32H5) | `-O3` | 11756 | 11524 | 3284 | 3280 |
+| Cortex-M0 (STM32F0) | `-Os` | 9036 | 8912 | 3280 | 3276 |
+| Cortex-M0 (STM32F0) | `-O3` | 13724 | 13420 | 3284 | 3280 |
+| Cortex-M33 (STM32H5) | `-Os` | 7656 | 7532 | 3280 | 3276 |
+| Cortex-M33 (STM32H5) | `-O3` | 11124 | 10892 | 3284 | 3280 |
 
 Tabela pochodzi sprzed dodania `<`, `>` i `?DUP` do biblioteki. W porównaniu
 na GCC 13.2.1 ich tekst zwiększył Flash o 168–172 B, a SRAM się nie zmienił.
@@ -228,7 +236,7 @@ Aby odtworzyć wszystkie cztery kompilacje z toolchainem
 `arm-none-eabi` i nagłówkami C++ dla ARM:
 
 ```sh
-sh tests/stm32-size.sh
+sh tests/stm32-size.sh                # SEL_DIR, ARM_CXX wybierają SEL i kompilator
 KEEP_BUILD=1 sh tests/stm32-size.sh  # zachowaj ELF-y, mapy i raporty .su
 ```
 

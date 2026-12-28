@@ -1,23 +1,20 @@
 #include "TinyForth.hpp"
 
-#include <array>
-#include <fstream>
-#include <iostream>
-#include <string>
-#include <string_view>
-#include <deque>
-#include <utility>
+// Linux front end. Only the C library is used, for the operating system's
+// files and terminal; all storage is static.
+#include <cstdio>
 
 namespace {
     // Preserve the previous CLI capacity even for 256 unrelated 12-byte names.
     using Forth = TinyForth<256, 12, 16, 3073>;
     using Cell = Forth::Cell;
+    using View = Forth::View;
 
     // A small virtual data memory for Linux. Forth addresses are byte offsets,
     // not host process pointers. Cell accesses are little-endian.
-    std::array<uint8_t, 64 * 1024> ram{};
+    SafeEmbeddedLibrary::Array<uint8_t, 64 * 1024> ram{};
 
-    void emit(char ch) { std::cout.put(ch); }
+    void emit(char ch) { std::fputc(ch, stdout); }
 
     bool readMemory(Cell address, Cell& value, size_t bytes) {
         if ((bytes != 1 && bytes != 4) || address > ram.size() - bytes)
@@ -36,90 +33,93 @@ namespace {
         return true;
     }
 
-    // Keep source storage stable even when new input lines are appended.
-    using Sources = std::deque<std::string>;
+    // Definitions borrow their text, so it is appended here and never moved or
+    // freed. When the arena is full, no more input can be accepted.
+    SafeEmbeddedLibrary::Array<char, 1024 * 1024> text{};
+    size_t used = 0;
+
+    // Appends everything up to EOF, or up to '\n' (not stored) for one line.
+    // False: read error or no room left.
+    bool append(std::FILE* in, bool line) {
+        for (;;) {
+            const int c = std::fgetc(in);
+            if (c == EOF) return !std::ferror(in);
+            if (line && c == '\n') return true;
+            if (used == text.size()) return false;
+            text[used++] = static_cast<char>(c);
+        }
+    }
+    View since(size_t start) { return View{text.data() + start, used - start}; }
 
     void reportError(const Forth& forth, const char* filename = nullptr) {
         const auto d = forth.error();
-        std::cerr << "Forth error";
-        if (filename) std::cerr << " in " << filename;
-        std::cerr << ": " << Forth::errorMessage(d.code)
-                  << " (depth " << d.depth << ", byte " << d.offset << ')';
-        if (!d.token.empty()) std::cerr << " at '" << d.token << "'";
-        std::cerr << '\n';
+        std::fflush(stdout);
+        std::fputs("Forth error", stderr);
+        if (filename) std::fprintf(stderr, " in %s", filename);
+        std::fprintf(stderr, ": %s (depth %zu, byte %zu)",
+                     Forth::errorMessage(d.code), d.depth, d.offset);
+        if (!d.token.empty()) {
+            std::fputs(" at '", stderr);
+            std::fwrite(d.token.data(), 1, d.token.size(), stderr);
+            std::fputc('\'', stderr);
+        }
+        std::fputc('\n', stderr);
     }
 
-    bool repl(Forth& forth, Sources& sources) {
-        std::string line;
-        while (true) {
-            std::cout << "forth> " << std::flush;
-            if (!std::cout) return false;
-            if (!std::getline(std::cin, line)) break;
+    bool repl(Forth& forth) {
+        for (;;) {
+            std::fputs("forth> ", stdout);
+            if (std::fflush(stdout)) return false;
+            const size_t start = used;
+            if (!append(stdin, true)) {
+                std::fputs("\nCannot read stdin or out of text memory\n", stderr);
+                return false;
+            }
+            if (std::feof(stdin) && used == start) break;
 
-            // Definitions borrow their text, so never reuse or free this line.
-            const auto& source = sources.emplace_back(std::move(line));
-            if (forth.eval(source))
-                std::cout << "ok\n";
+            if (forth.eval(since(start)))
+                std::puts("ok");
             else
                 reportError(forth);
+            if (std::feof(stdin)) break;
         }
-        std::cout << '\n';
-        return std::cin.eof() && !std::cin.bad() && bool(std::cout);
-    }
-
-    bool readAll(std::istream& in, std::string& source) {
-        char buffer[4096];
-        do {
-            in.read(buffer, sizeof buffer);
-            source.append(buffer, static_cast<size_t>(in.gcount()));
-        } while (in);
-        return in.eof() && !in.bad();
+        std::fputc('\n', stdout);
+        return !std::ferror(stdout);
     }
 }
 
 int main(int argc, char* argv[]) {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "Usage: " << argv[0] << " [FILE ...] [-i]\n"
-                  << "No files: interactive mode. -: read stdin to EOF.\n"
-                  << "-i: enter interactive mode after loading files.\n";
+    if (argc == 2 && View(argv[1]) == "--help") {
+        std::printf("Usage: %s [FILE ...] [-i]\n"
+                    "No files: interactive mode. -: read stdin to EOF.\n"
+                    "-i: enter interactive mode after loading files.\n", argv[0]);
         return 0;
     }
 
     Forth forth(emit, readMemory, writeMemory);
 
-    // Every definition borrows its original source. A deque keeps each
-    // string at a stable address, including short-string-optimized strings.
-    Sources sources;
-
-    const bool afterFiles = argc > 1 && std::string_view(argv[argc - 1]) == "-i";
+    const bool afterFiles = argc > 1 && View(argv[argc - 1]) == "-i";
     const bool interactive = argc == 1 || afterFiles;
     const int endArg = afterFiles ? argc - 1 : argc;
 
     for (int i = 1; i < endArg; ++i) {
-        auto& source = sources.emplace_back();
-        const std::string_view name = argv[i];
-
-        if (name == "-") {
-            if (!readAll(std::cin, source)) {
-                std::cerr << "Cannot read stdin\n";
-                return 1;
-            }
-        } else {
-            std::ifstream file(argv[i], std::ios::binary);
-            if (!file || !readAll(file, source)) {
-                std::cerr << "Cannot read " << name << '\n';
-                return 1;
-            }
+        const size_t start = used;
+        const bool standard = View(argv[i]) == "-";
+        std::FILE* file = standard ? stdin : std::fopen(argv[i], "rb");
+        const bool read = file && append(file, false);
+        if (file && !standard) std::fclose(file);
+        if (!read) {
+            std::fprintf(stderr, "Cannot read %s\n", standard ? "stdin" : argv[i]);
+            return 1;
         }
 
-        if (!forth.eval(source)) {
+        if (!forth.eval(since(start))) {
             reportError(forth, argv[i]);
             return 1;
         }
     }
 
-    if (interactive && !repl(forth, sources)) return 1;
+    if (interactive && !repl(forth)) return 1;
 
-    std::cout.flush();
-    return std::cout ? 0 : 1;
+    return std::fflush(stdout) || std::ferror(stdout) ? 1 : 0;
 }

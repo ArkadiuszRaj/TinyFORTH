@@ -729,7 +729,9 @@ Przykłady: `17 5 MOD .` → 2, `7 NEGATE ABS .` → 7. Na granicy signed 32 bit
 
 ### 7.1. Budowanie
 
-Wymagany jest kompilator obsługujący C++23 i GNU Make. Projekt przetestowano z GCC 14.2.
+Wymagany jest kompilator obsługujący C++23, GNU Make i
+SafeEmbeddedLibrary (SEL), domyślnie w katalogu `../SafeEmbeddedLibrary`.
+Inne położenie podaje `make SEL_DIR=...`.
 
 ```bash
 make
@@ -739,7 +741,7 @@ make test
 Albo bez Makefile:
 
 ```bash
-g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -I../SafeEmbeddedLibrary/include \
     -fno-exceptions -fno-rtti TinyForth-main.cpp -o tinyforth
 ```
 
@@ -783,9 +785,9 @@ Błędna linia powoduje komunikat `Forth error` wraz z opisem, tokenem, offsetem
 
 ### 7.4. Pamięć tekstu w CLI
 
-Pliki i kolejne linie REPL przechowywane są w `std::deque<std::string>`. Dopisywanie elementów do kolekcji nie zmienia adresów wcześniej przechowywanych obiektów string. Każdy tekst zostaje zachowany do końca procesu. Gwarantuje to ważność widoków na definicje, również dla krótkich napisów.
+Pliki i kolejne linie REPL są dopisywane do statycznej areny o rozmiarze 1 MiB. Tekst nie jest przenoszony ani zwalniany, więc widoki na definicje pozostają ważne. Gdy miejsca zabraknie, program zgłasza błąd odczytu i kończy pracę.
 
-Konsekwencją jest rosnące zużycie RAM podczas długich sesji. Nawet błędne linie lub linie bez definicji nie są obecnie zwalniane.
+Miejsce w arenie zajmują także błędne linie i linie bez definicji. Program dla Linuksa korzysta z biblioteki C tylko do obsługi plików i terminala.
 
 ## 8. API C++ i integracja z STM32
 
@@ -1092,7 +1094,136 @@ dla `CREATE` ani pamięcią zajmowaną przez tekst źródłowy.
 - Jedna instancja nie jest przygotowana do równoległego wywoływania z wielu wątków lub przerwań. Wywołania sterujące wykonaniem z funkcji natywnej są odrzucane; prymitywy nie mogą zawieszać się w połowie wykonania.
 - REPL obsługuje kompletne definicje w pojedynczej linii, bez buforowania niedokończonych bloków tekstu.
 
-Testy przeprowadzono na Linuksie. Nie przeprowadzono testów sprzętowych na STM32H5 ani pomiarów czasu wykonania i szczytowego użycia stosu na mikrokontrolerze.
+Testy przeprowadzono na Linuksie, a czasy zmierzono na płytkach STM32 (§9.3). Szczytowego użycia stosu na mikrokontrolerze nie mierzono.
+
+### 9.3. Budżet czasu na STM32
+
+Interpreter czyta tekst przy każdym wykonaniu, więc czas zależy od długości
+tekstu, a nie tylko od liczby działań. Tu są typowe pułapki i sposoby na nie.
+
+#### Ile to kosztuje
+
+Czasy zmierzono na płytkach Nucleo programem z `tests/stm32-bench/`
+(GCC 13.2, linkowanie tylko z SEL i `libgcc`, biblioteka podstawowa i pętle, przerwania wyłączone, rozgrzana
+pamięć podręczna, puste `EMIT`). Liczba to średnia z 64 wykonań `eval()`
+bez kosztu pustego `eval()`, w cyklach rdzenia.
+
+- **STM32G071** zastępuje Nucleo-G0B1RE: ten sam Cortex-M0+ i te same
+  2 cykle oczekiwania Flash, `ICEN` i `PRFTEN` włączone. Liczono licznikiem
+  `TIM2` przy 64 MHz, a czas w tabeli przeliczono na 60 MHz.
+- **STM32H503** zastępuje Nucleo-H533RE: ten sam Cortex-M33 przy 250 MHz,
+  VOS0, 5 cykli oczekiwania Flash, `ICACHE` włączony. Liczono `DWT->CYCCNT`.
+
+| Fragment | G071: cykle `-Os` | G071: `-Os` | G071: `-O3` | H503: cykle `-Os` | H503: `-Os` | H503: `-O3` |
+|---|---:|---:|---:|---:|---:|---:|
+| Średnio jeden token (krok `step(1)`) | 1 347 | 22 µs | 17 µs | 651 | 2,6 µs | 1,9 µs |
+| `1 2 - 0< DROP` | 4 334 | 72 µs | 57 µs | 2 105 | 8,4 µs | 6,5 µs |
+| `1 2 = DROP` | 6 204 | 103 µs | 83 µs | 2 974 | 12 µs | 9,8 µs |
+| `1 2 < DROP` | 21 177 | 353 µs | 256 µs | 10 507 | 42 µs | 31 µs |
+| `X @ DROP` (zmienna) | 3 578 | 60 µs | 46 µs | 1 627 | 6,5 µs | 5,7 µs |
+| `1000 7 MOD DROP` | 11 218 | 187 µs | 149 µs | 5 438 | 22 µs | 18 µs |
+| `1 IF THEN` | 6 869 | 114 µs | 88 µs | 3 665 | 15 µs | 11 µs |
+| `0 IF` + 10 × `DUP` + `THEN` | 13 384 | 223 µs | 94 µs | 6 093 | 24 µs | 12 µs |
+| Komentarz, 40 znaków | 1 064 | 18 µs | 17 µs | 532 | 2,1 µs | 2,0 µs |
+| Obieg `BEGIN DEC DUP 0= UNTIL` | 9 211 | 154 µs | 121 µs | 4 477 | 18 µs | 14 µs |
+| Obieg pustej pętli `DO LOOP` | 36 224 | 604 µs | 464 µs | 17 232 | 69 µs | 55 µs |
+| Najdłuższy krok wczytania biblioteki (`:`) | 17 953 | 299 µs | 70 µs | 11 314 | 45 µs | 10 µs |
+| **Pominięcie gałęzi 1800 B, jeden krok** | **342 869** | **5,7 ms** | **1,3 ms** | **140 757** | **563 µs** | **161 µs** |
+
+Wczytanie biblioteki podstawowej z pętlami (58 kroków) trwa na G071 4,0 ms
+przy `-Os` i 1,7 ms przy `-O3`, a na H503 0,56 ms i 0,22 ms.
+
+Jeśli skrypt ma dostać 20% czasu przy okresie 1 ms, to na G071 zmieści się
+w tym ok. 9 tokenów, a na H503 ok. 75. Kod o krótszym okresie niż kilka
+milisekund na G071 powinien więc być w C++.
+
+#### Pułapka 1: `step(n)` liczy tokeny, nie czas
+
+Jeden krok może trwać bardzo różnie. Najdłuższe są:
+
+- `IF`, `ELSE` lub `WHILE`, które pomija długą gałąź: cały jej tekst w jednym kroku;
+- `:` z długą definicją: szuka `;` w jednym kroku;
+- `EMIT`, `.` i `WORDS`, gdy funkcja wyjścia czeka na UART. Przy 115200 b/s
+  to 87 µs na znak;
+- własne słowa natywne.
+
+Zamiast stałego `n` licz czas i zapisuj najdłuższy krok:
+
+```cpp
+static uint32_t worst; // najdłuższy krok w cyklach, do odczytu w debuggerze
+
+// Wywołuj z pętli głównej. Może przekroczyć budżet najwyżej o jeden krok.
+void forthSlice(Forth& forth, uint32_t budget) {
+    const uint32_t start = cycles();
+    while (forth.status() == Forth::Status::Running && cycles() - start < budget) {
+        const uint32_t before = cycles();
+        forth.step(1);
+        const uint32_t spent = cycles() - before;
+        if (spent > worst) worst = spent;
+    }
+}
+```
+
+`cycles()` musi zwracać wolnobieżny licznik 32-bitowy:
+
+- **STM32H503 (Cortex-M33):** `DWT->CYCCNT`, po ustawieniu `TRCENA`
+  w `CoreDebug->DEMCR` i `CYCCNTENA` w `DWT->CTRL`.
+- **STM32G071 (Cortex-M0+):** nie ma `CYCCNT`. Użyj 32-bitowego `TIM2`
+  bez preskalera, z `ARR = 0xFFFFFFFF`.
+
+Przerwania zawyżają `worst`. Do porównania wariantów skryptu mierz bez nich.
+
+#### Pułapka 2: długie gałęzie
+
+Pomijanie czyta tekst aż do `ELSE` lub `THEN`. Przenieś treść do osobnego
+słowa, a do pominięcia zostanie jeden token:
+
+```forth
+( źle: przy zimnym czujniku skaner czyta całą gałąź )
+: TICK HOT? IF ... dwadzieścia linii ... THEN ;
+
+( dobrze )
+: COOL-DOWN ... dwadzieścia linii ... ;
+: TICK HOT? IF COOL-DOWN THEN ;
+```
+
+To najskuteczniejsza zmiana: krok skraca się z milisekund do mikrosekund.
+
+#### Pułapka 3: tekst w pętlach
+
+- **Komentarze kosztują przy każdym obiegu.** Trzymaj je nad definicją,
+  a nie w ciele pętli.
+- **Słowa z biblioteki się rozwijają.** W gorącej pętli `1 +` jest tańsze niż
+  `1+`, a `- 0<` pięć razy tańsze niż `<`. Skrót `- 0<` jest poprawny
+  tylko wtedy, gdy różnica mieści się w 32 bitach ze znakiem, np. dla ADC.
+- **`DO`/`LOOP` jest cztery razy droższe** od `BEGIN DEC DUP 0= UNTIL`.
+  Używaj go tam, gdzie potrzebujesz `I`, a obiegów jest mało.
+- **Obliczenia wynoś przed pętlę**, bo nic ich nie zoptymalizuje.
+- **Pętlę po próbkach zamień na słowo natywne**, np. `AVG ( addr n -- x )`.
+  Forth decyduje, co zrobić, a C++ liczy.
+
+#### Pułapka 4: ustawienia układu i kompilatora
+
+- **Kompiluj plik z interpreterem z `-O3`**, jeśli masz kilka KB Flash
+  zapasu. Zwykły kod jest o 10–40% szybszy, a pomijanie tekstu 3,5–4,5 razy:
+  gałąź 1800 B to 1,3 ms zamiast 5,7 ms na G071. Najwięcej zyskuje skaner
+  tekstu, który przy `-Os` nie jest rozwijany w miejscu wywołania.
+- **Włącz pamięć podręczną Flash.** Na H503 uruchom `ICACHE`: przy 250 MHz
+  Flash wymaga wielu cykli oczekiwania. Na G071 włącz `ICEN` i `PRFTEN`
+  w `FLASH->ACR`. Bez tego czasy z tabeli będą wyraźnie dłuższe.
+
+#### Podział pracy
+
+| Zadanie | Gdzie |
+|---|---|
+| Przerwania, regulator prądu, PWM, DSP | C++ |
+| Odczyt ADC, filtr, debouncing | C++, wynik jako słowo |
+| Zabezpieczenia wymagające gwarantowanej reakcji | C++ lub sprzęt |
+| Progi, stany, sekwencje, alarm co 10–100 ms | Forth |
+| Wczytanie bibliotek i definicji | przy starcie, przed pętlą główną |
+
+Nie uruchamiaj skryptu w przerwaniu. Przerwanie niech ustawi flagę lub zapisze
+próbkę, a skrypt odczyta ją w pętli głównej.
 
 ### 9.3. Budżet czasu na STM32
 
@@ -1274,6 +1405,17 @@ make test
 ```
 
 Makefile sprawdza wykonanie wsadowe ze stdin, utrzymanie definicji i stosu w REPL oraz dostęp do wydzielonej pamięci. `tests/execution.cpp` obejmuje kroki i wznawianie, zagnieżdżone pętle, anulowanie, skojarzenia CREATE/DOES>, limity, diagnostykę i nowe operacje CPU. `tests/trie.cpp` sprawdza też granice indeksów i źródło tylko do odczytu. Przykład projektu wypisuje 27, 625, −1 oraz sekwencję od 5 do 1.
+
+Pomiar czasu na płytce (§9.3) jest w `tests/stm32-bench/`. Korzysta z plików
+startowych, CMSIS, skryptów linkera i `SystemInit` z `test/hwver/bsp`
+SafeEmbeddedLibrary, która ma leżeć obok repozytorium, a obraz wgrywa i raport
+odczytuje jej `tools/hwver_run.py`:
+
+```bash
+cd tests/stm32-bench
+make run BOARD=h533 OPT=-O3 SN=<numer ST-Link>
+make BOARD=g0b1 OPT=-Os    # tylko build
+```
 
 Dalsze testy przydatne podczas rozwoju: błędne tokeny i przepełnione literały, niedomiar i przepełnienie stosu, dzielenie przez zero, błędne wyrównanie pamięci, zagnieżdżone warunki i pętle, brak znacznika końca, redefinicja słów oraz zachowanie źródeł tekstowych w długiej sesji REPL.
 
