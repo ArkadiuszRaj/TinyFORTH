@@ -1,4 +1,4 @@
-<!-- Źródło prezentacji: tools/slides_pdf.py robi z niego docs/TinyForth_prezentacja.pdf. -->
+<!-- Źródło prezentacji: tools/slides_pdf.py robi z niego artefacts/TinyForth_prezentacja.pdf. -->
 <!-- stamp: stan: a51b65d · 28.12.2026 -->
 
 # Forth, który zmienia urządzenie bez kompilacji {: .cover kicker="TinyForth" }

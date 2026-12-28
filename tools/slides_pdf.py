@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""doc: docs/prezentacja.md -> docs/TinyForth_prezentacja.pdf.
+"""doc: docs/prezentacja.md -> artefacts/TinyForth_prezentacja.pdf.
 
 The layout, CSS and overflow check are SafeEmbeddedLibrary's
 tools/slides_pdf.py (see its docstring for the source format). Only the logo,
@@ -45,6 +45,7 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if not args:
         args = [str(ROOT / "docs" / "prezentacja.md"),
-                "--output", str(ROOT / "docs" / "TinyForth_prezentacja.pdf")]
+                "--output", str(ROOT / "artefacts" / "TinyForth_prezentacja.pdf")]
+        (ROOT / "artefacts").mkdir(exist_ok=True)
     sys.argv[1:] = args
     sys.exit(sel.main())
