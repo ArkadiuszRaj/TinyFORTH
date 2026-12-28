@@ -36,3 +36,14 @@ test: tinyforth tests/create tests/trie tests/execution
 
 clean:
 	$(RM) tinyforth tests/create tests/trie tests/execution
+
+# The user manual as a PDF, made by the View family's tool.
+VIEW_SHELL ?= ../View-Shell
+.PHONY: manual
+manual:
+	python3 $(VIEW_SHELL)/tools/manual_pdf.py . --lang pl --version "$$(git describe --tags --always --dirty)"
+
+# The presentation as a PDF, laid out by SafeEmbeddedLibrary's slides tool.
+.PHONY: slides
+slides:
+	SEL_DIR=$(SEL_DIR) python3 tools/slides_pdf.py

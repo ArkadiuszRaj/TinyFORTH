@@ -1,0 +1,14 @@
+{
+  "name": "TinyForth",
+  "author": "Arkadiusz Raj",
+  "keywords": "Forth, interpreter, STM32, C++23, SEL",
+  "logo": "docs/img/logo.svg",
+  "logo_width": "42mm",
+  "pl": {
+    "source": "docs/podrecznik.md",
+    "file": "TinyForth-podrecznik",
+    "subtitle": "Podręcznik użytkownika",
+    "lead": "Minimalny, niedestrukcyjny interpreter Forth dla STM32: składnia, słowa, przykłady, wbudowanie w firmware i budżet czasu",
+    "subject": "Podręcznik użytkownika interpretera TinyForth"
+  }
+}

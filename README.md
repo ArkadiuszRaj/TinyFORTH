@@ -212,9 +212,6 @@ z SEL i `libgcc`.
 | Cortex-M33 (STM32H5) | `-Os` | 7656 | 7532 | 3280 | 3276 |
 | Cortex-M33 (STM32H5) | `-O3` | 11124 | 10892 | 3284 | 3280 |
 
-Tabela pochodzi sprzed dodania `<`, `>` i `?DUP` do biblioteki. W porównaniu
-na GCC 13.2.1 ich tekst zwiększył Flash o 168–172 B, a SRAM się nie zmienił.
-
 Wpis słownika RAM przechowuje w unii wskaźnik do funkcji natywnej
 lub widok na tekst definicji. Na Cortex-M rozmiar wpisu zmalał z 16 do 12 B.
 Przy 81 wpisach (w tym wpisie zerowym) oszczędność wynosi **324 B SRAM**.
